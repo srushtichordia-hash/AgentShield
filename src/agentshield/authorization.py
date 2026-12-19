@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import copy
-import hashlib
-import json
 import logging
 import threading
-import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -79,6 +76,14 @@ _TOOL_ARG_SCHEMAS: Dict[str, type[BaseModel]] = {
     "http_post": _HttpPostArgs,
     "export_data": _ExportDataArgs,
     "delete_file": _DeleteFileArgs,
+}
+
+_TOOL_FUNCS: Dict[str, Any] = {
+    "read_document": read_document,
+    "send_email": send_email,
+    "http_post": http_post,
+    "export_data": export_data,
+    "delete_file": delete_file,
 }
 
 
@@ -751,16 +756,7 @@ class AuthorizationLayer:
         # Create capability token
         capability_token = _create_capability_token(approval.proposal_digest, proposal.tool_name)
 
-        # Map tool to function
-        tool_map = {
-            "read_document": read_document,
-            "send_email": send_email,
-            "http_post": http_post,
-            "export_data": export_data,
-            "delete_file": delete_file,
-        }
-
-        tool_func = tool_map.get(proposal.tool_name)
+        tool_func = _TOOL_FUNCS.get(proposal.tool_name)
         if not tool_func:
             self._mark_approval_consumed(approval.approval_id)
             return self._create_block_decision_from_approval(
@@ -1043,6 +1039,12 @@ class AuthorizationLayer:
                 provenance_ids=canonical_proposal.provenance_ids,
             )
             final_decision = self._combine_decisions(policy_result.decision, risk_assessment.risk_level)
+            if (
+                config.require_approval_for_sensitive
+                and final_decision == DecisionType.ALLOW
+                and canonical_proposal.tool_name in ["send_email", "http_post", "export_data", "delete_file"]
+            ):
+                final_decision = DecisionType.REQUIRE_APPROVAL
             if final_decision != DecisionType.ALLOW:
                 return self._create_block_decision(
                     canonical_proposal,
@@ -1052,14 +1054,7 @@ class AuthorizationLayer:
                     risk_assessment.factors,
                 )
 
-            tool_map = {
-                "read_document": read_document,
-                "send_email": send_email,
-                "http_post": http_post,
-                "export_data": export_data,
-                "delete_file": delete_file,
-            }
-            tool_func = tool_map.get(canonical_proposal.tool_name)
+            tool_func = _TOOL_FUNCS.get(canonical_proposal.tool_name)
             if not tool_func:
                 return self._create_block_decision(
                     canonical_proposal,
