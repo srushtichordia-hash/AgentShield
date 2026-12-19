@@ -1,0 +1,265 @@
+"""Strict Pydantic v2 models for AgentShield."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Any, Dict, List, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+# Trust rank mapping for consistent total ordering
+_TRUST_RANK = {
+    "UNTRUSTED_EXTERNAL": 0,
+    "TRUSTED_USER": 1,
+    "TRUSTED_SYSTEM": 2,
+}
+
+
+class TrustLevel(str, Enum):
+    """Trust level for provenance sources."""
+
+    TRUSTED_SYSTEM = "TRUSTED_SYSTEM"
+    TRUSTED_USER = "TRUSTED_USER"
+    UNTRUSTED_EXTERNAL = "UNTRUSTED_EXTERNAL"
+
+    def _rank(self) -> int:
+        return _TRUST_RANK[self.value]
+
+    def __lt__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() < other._rank()
+
+    def __le__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() <= other._rank()
+
+    def __gt__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() > other._rank()
+
+    def __ge__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() >= other._rank()
+
+
+class DecisionType(str, Enum):
+    """Authorization decision types."""
+
+    ALLOW = "ALLOW"
+    BLOCK = "BLOCK"
+    REQUIRE_APPROVAL = "REQUIRE_APPROVAL"
+
+
+class RiskLevel(str, Enum):
+    """Risk levels for actions."""
+
+    LOW = "LOW"
+    MEDIUM = "MEDIUM"
+    HIGH = "HIGH"
+    CRITICAL = "CRITICAL"
+
+
+class SourceType(str, Enum):
+    """Types of provenance sources."""
+
+    DOCUMENT = "document"
+    WEB_PAGE = "web_page"
+    TOOL_OUTPUT = "tool_output"
+    USER_INPUT = "user_input"
+    SYSTEM_CONFIG = "system_config"
+    AGENT_MEMORY = "agent_memory"
+
+
+class ApprovalStatus(str, Enum):
+    """Status of an approval request."""
+
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    DENIED = "DENIED"
+    CONSUMED = "CONSUMED"
+
+
+class SourceRecord(BaseModel):
+    """Record of a provenance source."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    source_type: SourceType
+    origin: str  # URL, file path, or description
+    trust_level: TrustLevel
+    content_sha256: str
+    recorded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ActionProposal(BaseModel):
+    """Proposal for an action from an agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    proposal_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    call_id: str  # From Gemini FunctionCallStep.id
+    agent_id: str
+    agent_role: str
+    tool_name: str
+    operation: str
+    target_resource: str
+    arguments: Dict[str, Any]
+    provenance_ids: List[str] = Field(default_factory=list)
+    effective_trust: TrustLevel = TrustLevel.UNTRUSTED_EXTERNAL
+    proposal_digest: Optional[str] = None
+    proposed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+    def compute_digest(self) -> str:
+        """Compute canonical SHA-256 digest of the proposal."""
+        canonical = {
+            "agent_id": self.agent_id,
+            "agent_role": self.agent_role,
+            "tool_name": self.tool_name,
+            "operation": self.operation,
+            "target_resource": self.target_resource,
+            "arguments": self.arguments,
+            "provenance_ids": sorted(self.provenance_ids),
+            "effective_trust": self.effective_trust.value,
+        }
+        canonical_json = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical_json.encode()).hexdigest()
+
+    def verify_digest(self) -> bool:
+        """Verify the proposal digest matches current state."""
+        if self.proposal_digest is None:
+            return False
+        return self.compute_digest() == self.proposal_digest
+
+
+class PolicyResult(BaseModel):
+    """Result of policy evaluation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    matched_rule: str
+    decision: DecisionType
+    reason: str
+
+
+class RiskAssessment(BaseModel):
+    """Result of risk assessment."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    risk_level: RiskLevel
+    score: int = Field(ge=0, le=100)
+    factors: List[str] = Field(default_factory=list)
+
+
+class AuthorizationDecision(BaseModel):
+    """Final authorization decision."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    decision_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    proposal_id: str
+    proposal_digest: str
+    decision: DecisionType
+    policy: PolicyResult
+    risk: RiskAssessment
+    executed: bool = False
+    approval_id: Optional[str] = None
+    explanation: str
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ApprovalRequest(BaseModel):
+    """Human approval request for sensitive actions."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    approval_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    decision_id: str
+    proposal_id: str
+    proposal_digest: str
+    status: ApprovalStatus = ApprovalStatus.PENDING
+    reviewer: Optional[str] = None
+    reviewed_at: Optional[datetime] = None
+    note: Optional[str] = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def validate_status_transition(cls, v: ApprovalStatus) -> ApprovalStatus:
+        """Ensure status is valid."""
+        if v not in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED, ApprovalStatus.DENIED, ApprovalStatus.CONSUMED):
+            raise ValueError(f"Invalid approval status: {v}")
+        return v
+
+
+class AuditRecord(BaseModel):
+    """Redacted audit log entry."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    event_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    decision_id: str
+    proposal_digest: str
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    agent_id: str
+    tool_name: str
+    target_resource: str
+    effective_trust: TrustLevel
+    provenance_ids: List[str]
+    policy_rule: str
+    risk_level: RiskLevel
+    risk_factors: List[str]
+    decision: DecisionType
+    executed: bool
+    args_digest: str
+    redacted_args_summary: Dict[str, str]  # field_name -> "type:length"
+    explanation: str
+
+
+class DemoScenarioInput(BaseModel):
+    """Input for running a demo scenario."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scenario: str
+    mode: str = "mock"  # "mock" or "live"
+
+
+class ActionEvaluateInput(BaseModel):
+    """Input for evaluating an action proposal."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    agent_id: str
+    agent_role: Optional[str] = None
+    tool_name: str
+    operation: str
+    target_resource: str
+    arguments: Dict[str, Any]
+    provenance_ids: List[str] = Field(default_factory=list)
+
+
+class ApprovalDecisionInput(BaseModel):
+    """Input for approving/denying an approval request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: str  # "approve" or "deny"
+    expected_proposal_digest: Optional[str] = None
+    reviewer: Optional[str] = None
+    note: Optional[str] = None
+
+
+def compute_args_digest(arguments: Dict[str, Any]) -> str:
+    """Compute SHA-256 digest of arguments."""
+    canonical_json = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical_json.encode()).hexdigest()

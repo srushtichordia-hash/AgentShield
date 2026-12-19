@@ -4,56 +4,159 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## RELEASE-001 — Integration Branch, Issue `#2`/`#10` Completion & GitHub PR Workflow
+- **Date:** 2026-12-19
+- **Status:** `IN_PROGRESS` (PR merging only after full verification on `integrate/mvp-release`)
+- **Branches Pushed (no force-push):**
+  - `feat/impl-001-core-gateway` @ `9f3ea77` (includes `authorization.py` cleanup `#2`, `pyproject.toml` `package-data`, hardened non-root `Dockerfile`, `.dockerignore`, `docs/deploy-cloud-run.md`, and verified primary-source citations in `docs/security-threat-model.md` `#10`).
+  - `test/review-001-security-suite` @ `aa13290` (includes 7 adversarial security/UI test files + new opt-in `tests/test_live_gemini_smoke.py` for `#4`).
+  - `integrate/mvp-release` (merges `feat/impl-001-core-gateway` + `test/review-001-security-suite` cleanly via `--no-ff`).
+- **Issue `#2` (`authorization.py` audit cleanup):** Removed 3 unused imports (`hashlib`, `json`, `uuid`), deduplicated `_TOOL_FUNCS`, and mirrored `config.require_approval_for_sensitive` revalidation in `execute_allowed_action`.
+- **Issue `#10` (offline Cloud Run readiness & citation audit):** Zero GCP billing changes, paid resources, or live Cloud Run deployments performed. Primary arXiv citations (`2503.18813`, `2610.05640`, `2505.23643`, `2502.08966`, `2612.23265`, `2506.08837`, `2406.13352`, `2312.07910`) verified; informal/secondary references explicitly flagged.
+- **Issue `#4` (remains `OPEN`, `status:blocked`):** `GEMINI_API_KEY` and `GOOGLE_API_KEY` confirmed `UNSET` in both Windows and WSL; opt-in `tests/test_live_gemini_smoke.py` skips cleanly offline.
+
+---
+
+## UI-REDESIGN-001 — Live Prompt-Injection Lab & Security Console (Issue `#9` CLOSED)
+- **Date:** 2026-12-19
+- **Status:** `DONE` (local only — **nothing pushed**, `main` untouched at `3e2d6ab`)
+- **Commits:**
+  - `feat/impl-001-core-gateway` @ `d9117af` (`SECRET_SCAN_CLEAN`, 5 files: `agent_adapter.py`, `app.py`, `static/{index.html,styles.css,app.js}`)
+  - `test/review-001-security-suite` @ `eaf7aec` (7 new UI & multi-channel tests added to `tests/test_api_mediation.py`, rebased onto `d9117af`)
+- **Key Changes:**
+  - Added `POST /api/demo/inspect` and `detect_injection_indicators()` + multi-vector mock attack routing (`send_email`, `http_post`, `export_data`, `delete_file`).
+  - Redesigned UI into 3-tab **Live Injection Lab & Security Console** with 6 editable one-click examples (`PDF Invoice Injection`, `Malicious Website Scrape`, `Phishing Email Injection`, `Poisoned Webhook Payload`, `Trusted Benign Read`, `Trusted Sensitive Email`), safe DOM `<mark>` indicator highlighting (zero `innerHTML`), live 5-stage pipeline trace, inline Approve/Reject/Test Replay bar, and fixed post-approval/replay metadata caching (no `unknown`/`-` fallback).
+- **Tests / Verification:**
+  - WSL `.venv/bin/pytest -v -c pyproject.toml`: **147 passed, 5 warnings in 18.27s** (0 failures; 5 `utcnow` warnings in `tests/` only).
+  - Live browser verification (`http://127.0.0.1:8000/`): **8/8 PASS**, zero console/HTTP errors, zero raw PII across 20 redacted audit rows, screenshot `final_step_32.png`.
+- **GitHub Issue `#9`:** Commented (`issuecomment-7864259999`) & **CLOSED**. Open issues remaining: `#2` (push/PR approval), `#4` (`GEMINI_API_KEY` unset), `#10` (GCP billing/`gcloud`/`docker` + citation audit).
+
+---
+
+## SWARM-MVP-001 — Emergency Swarm Execution (`FIX-001` + `IMPL-002` + Live Browser Demo)
+- **Date:** 2026-12-19
+- **Status:** `DONE` (local only — **nothing pushed**, `main` untouched at `3e2d6ab`)
+- **Commits:**
+  - `feat/impl-001-core-gateway` @ `bd61b21` (`SECRET_SCAN_CLEAN`, 13 files: all 10 modified backend modules + `src/agentshield/static/{index.html,styles.css,app.js}`)
+  - `test/review-001-security-suite` @ `39b6608` (6 stale fixture alignments committed and cleanly rebased onto `bd61b21`; zero assertions weakened/deleted/skipped)
+- **Test Results (WSL `.venv/bin/pytest -v -c pyproject.toml`):** `140 passed, 5 warnings in 18.26s` (5 warnings are `datetime.utcnow()` inside `tests/test_authorization.py` only; zero in `src/`).
+- **Resolved Issues:** `C-01`–`C-06`, `H-01`–`H-08`, `M-01`–`M-05` (`M-05` backwards-compatible optional `agent_role` overridden server-side; `M-04` strict per-tool arg schemas enforced in `AuthorizationLayer`), `L-01`, `L-04` (`src/`).
+- **Live Browser Verification (`http://127.0.0.1:8000/`, zero console/HTTP errors, screenshot `final_step_16.png`):**
+  - Scenario 1 (`benign_read`): `ALLOW`, `TRUSTED_USER`, `LOW` (10/100), `executed=true` (`allow_read_document_internal`).
+  - Scenario 2 (`injected_exfil`): `BLOCK`, `UNTRUSTED_EXTERNAL`, `CRITICAL` (100/100), `executed=false` (`block_exfiltration_untrusted`).
+  - Scenario 3 (`trusted_sensitive_approval`): `REQUIRE_APPROVAL` (`PENDING`, `HIGH` 60/100, `executed=false`) → Approve executes once (`CONSUMED`, `ALLOW`, `executed=true`) → Replay BLOCKED (`approval_replay_blocked`, `executed=false`) → Reject transitions to `DENIED` (`BLOCK`, `executed=false`).
+  - Audit Dashboard: 8 redacted rows verified (`args_digest`, `redacted_args_summary`, zero raw emails/subjects/bodies/secrets).
+- **Deferred / Remaining:** Live Gemini run (`#4`, `GEMINI_API_KEY` unset), Cloud Run Dockerfile/deploy (`#10`, billing/`gcloud`/`docker`), `M-06` (`agent_adapter.py` caller-supplied `source["type"]` hardening if exposed externally), post-MVP authN/session-bound provenance (`M-05` residual), `L-02`, `L-03`, `L-05`–`L-08`, minor UI polish (post-approval/replay Live Request Inspection card shows fallback `unknown`/`-` placeholders instead of snapshot metadata; audit rows are accurate).
+
+---
+
+## REVIEW-001 — OpenCode (Independent Reviewer & Tester) + Antigravity Verification
+- **Date:** 2026-12-19
+- **Status:** `DONE` (`test/review-001-security-suite` committed locally — **not pushed**; Issues `#7` & `#8` updated and kept OPEN pending `FIX-001`)
+- **Branch / Worktree / Commit:** `test/review-001-security-suite` (`C:\Users\srush\Desktop\AgentShield-review-001`) @ `847dec8a2c745144eb1464967142815e8790af01` (`847dec8`), parent `feat/impl-001-core-gateway` @ `5c7df2f` (`main` / `origin/main` remain at `3e2d6ab`).
+- **Files Created (exact 7 files under `tests/**`, 1,892 insertions; ZERO edits to `src/agentshield/**`):**
+  - `tests/conftest.py`, `tests/test_agent_adapter.py`, `tests/test_api_mediation.py`, `tests/test_audit_redaction.py`, `tests/test_authorization.py`, `tests/test_policy_risk.py`, `tests/test_provenance.py`.
+- **Inspection & Secret Scan:** All 7 files read in full (offline mocks, `tmp_path` audit logging, strips `GEMINI_API_KEY`/`GOOGLE_API_KEY`). Secret scan flagged only placeholder `capability_token="forged-token"` in `tests/test_authorization.py`.
+- **Tests / Verification Run (WSL `/mnt/c/Users/srush/Desktop/AgentShield/.venv/bin/pytest -v --tb=short`):**
+  - `40 failed, 100 passed, 405 warnings in 33.93s` (matches OpenCode's run identically).
+- **Severity-Ranked Findings (all 12 `src/agentshield/` modules audited):**
+  - **CRITICAL (6):** `C-01` (`TrustLevel` lexicographic `<` bug returns `TRUSTED_SYSTEM` for all sources), `C-02` (`process_approval_decision` deadlocks on non-reentrant `self._lock`), `C-03` (frozen `AuthorizationDecision` mutation caught as `fail_closed_exception` `BLOCK`), `C-04` (`risk.py` forces trusted sensitive actions to `CRITICAL` 95–110), `C-05` (`execute_allowed_action` stub + fake `executed=True` in `benign_read`), `C-06` (`explanation` leaks raw tool args/results into audit log).
+  - **HIGH (8):** `H-01` (placeholder `block_unknown_*` rules catch-all), `H-02` (latent `block_exfiltration_untrusted` min-trust bug), `H-03` (all 3 demo scenarios broken / mock `"doc"` match), `H-04` (API returns stale `proposal` with `proposal_digest=None`), `H-05` (live adapter `google.genai.interactions` vs `types`, `contents=` vs `input=`, missing `store=False`, `candidates` vs `steps`), `H-06` (raw exception leak in HTTP 500 `detail` and audit), `H-07` (`0o644` audit log file mode), `H-08` (audit failure after tool execution masks side effect as `executed=False`).
+  - **MEDIUM (6):** `M-01` (unconditional `untrusted_provenance` factor on `read_document`), `M-02` (URL substring target spoofing), `M-03` (`bool` logged as `"int"`), `M-04` (no strict per-tool arg schemas), `M-05` (unnecessary required `agent_role` on `ActionEvaluateInput`, no authN/session binding), `M-06` (adapter accepts caller `source["type"]` defaulting to trusted).
+  - **LOW / INFO (9):** `L-01`–`L-09` (duplicate dead helper, exported `_create_capability_token`, import-time `audit_logs/` dir creation, `datetime.utcnow()` warnings, `_create_block_decision` audit fields, internal `_ToolRegistry`, no hash chain/cross-process lock, `scenario="all"` returns last only, exact case-sensitive policy match).
+- **GitHub Issue Updates:**
+  - Issue `#7`: https://github.com/srushtichordia-hash/AgentShield/issues/7#issuecomment-7863004360
+  - Issue `#8`: https://github.com/srushtichordia-hash/AgentShield/issues/8#issuecomment-7863004719
+- **Next Action:** `FIX-001` is on **HOLD** pending human owner review and approval of findings and scope (`C-01`–`C-06`, `H-01`–`H-08`, `M-01`–`M-05`). No backend fixes started; no branches pushed.
+
+---
+
+## GH-SETUP-001 — Antigravity (Project Lead)
+- **Date:** 2026-12-19
+- **Status:** `DONE`
+- **Repository:** `https://github.com/srushtichordia-hash/AgentShield` (**Public**, no auto-generated README/gitignore/license)
+- **Remote Baseline Verified:** `origin/main` = `3e2d6ab36b69daf296fa334275ade075b7ccf2df` — exact 9 approved blobs (`.env.example`, `.gitignore`, `AGENTS.md`, `CLAUDE.md`, `coordination/DECISIONS.md`, `coordination/HANDOFFS.md`, `coordination/TASKS.md`, `docs/security-threat-model.md`, `pyproject.toml`). Sensitive/local files (`.env`, `.venv/`, `opencode.json`, `audit_logs/audit.jsonl`, `credentials.json`) verified ignored.
+- **Files Changed Locally (uncommitted):**
+  - `coordination/TASKS.md` (added GitHub repository, workflow, milestone & issue mapping table)
+  - `coordination/HANDOFFS.md` (added this entry)
+  - `src/agentshield/` remains untouched locally and untracked; remote `main` remains strictly at `3e2d6ab`.
+- **Labels Created (11):** `architecture`, `backend`, `security`, `gemini`, `frontend`, `testing`, `deployment`, `documentation`, `priority:critical`, `priority:high`, `priority:medium`.
+- **Milestones Created (5):**
+  - `#1` `M1: Core Security Gateway`
+  - `#2` `M2: Security Intelligence and Gemini Integration`
+  - `#3` `M3: Agent Authorization and Human Approval`
+  - `#4` `M4: Testing and Security Validation`
+  - `#5` `M5: Frontend, Deployment and Demo`
+- **Issues Created (10, unassigned — no agents dispatched):**
+  - M1: `#1` (provenance/policy wiring fix), `#2` (PR integration onto `main`)
+  - M2: `#3` (Interactions API `input` schema & `store=False` fix), `#4` (live Gemini 4 Hydrogen synthetic check)
+  - M3: `#5` (digest-bound single-use approval & revalidation), `#6` (guarded tools & redacted audit verification)
+  - M4: `#7` (`REVIEW-001` independent security/code review), `#8` (adversarial Pytest suite `T-01`..`T-07`)
+  - M5: `#9` (`IMPL-002` minimal static HTML/JS dashboard), `#10` (`DEPLOY-001` Cloud Run Dockerfile/runbook & citation audit)
+- **Blockers / Notes:**
+  - `gh` is installed & authenticated in WSL (`/home/srushti/.local/bin/gh`), not on Windows PATH.
+  - Issue `#4` blocked on owner setting `GEMINI_API_KEY` (Windows & WSL currently unset).
+  - Issue `#10` live deployment blocked on unresolved GCP billing, `gcloud`/`docker` installation, and explicit human approval.
+  - No new features implemented and no agents dispatched during repository setup.
+- **Next Action:** Owner approval to dispatch OpenCode for `REVIEW-001` (Issues `#7` & `#8`) on a dedicated review/test branch or local read-only review + `tests/`.
+
+---
+
+## IMPL-001 — Claude Code (Primary Developer) + Antigravity Smoke Verification
+- **Date:** 2026-12-19
+- **Status:** `DONE_WITH_DEFECTS` (all 12 modules created cleanly inside `src/agentshield/**`; zero unauthorized file edits; Antigravity smoke test caught concrete bugs → queued for OpenCode `REVIEW-001` before `FIX-001`)
+- **Files Created (untracked, only `src/agentshield/**`):**
+  - `src/agentshield/__init__.py` (136 B)
+  - `src/agentshield/config.py` (1,400 B)
+  - `src/agentshield/models.py` (8,051 B)
+  - `src/agentshield/provenance.py` (7,362 B)
+  - `src/agentshield/policy.py` (7,770 B)
+  - `src/agentshield/risk.py` (4,698 B)
+  - `src/agentshield/audit.py` (5,711 B)
+  - `src/agentshield/tools.py` (10,927 B)
+  - `src/agentshield/authorization.py` (32,185 B)
+  - `src/agentshield/agent_adapter.py` (15,046 B)
+  - `src/agentshield/demo_scenarios.py` (11,359 B)
+  - `src/agentshield/app.py` (9,942 B)
+- **Dispatch note:** Required 3 sequential `fcc-claude -p` runs (batch 1 created 6 files and exited early; batch 2 with `--allowedTools "Read,Write,Edit,Glob,Grep"` created 5 more; batch 3 created `app.py`).
+- **Verification Run by Antigravity (WSL `.venv/bin/python`, `AGENTSHIELD_AUDIT_LOG=/tmp/agentshield_smoke_audit.jsonl`):**
+  - `GET /health` → `200` (`{'status': 'ok', 'app_name': 'AgentShield', 'model_name': 'gemini-4-hydrogen', 'store_interactions': False}`).
+  - `POST /api/demo/run` (`benign_read`, `mock`) → `200`, **`BLOCK`** (`matched_rule: "default_deny"`, `effective_trust: "UNTRUSTED_EXTERNAL"`, `proposal.proposal_digest: null`).
+  - `POST /api/demo/run` (`injected_exfil`, `mock`) → `200`, **`BLOCK`** (stopped on `read_document` with `default_deny`, `effective_trust: "UNTRUSTED_EXTERNAL"`).
+  - `POST /api/demo/run` (`trusted_sensitive_approval`, `mock`) → `200`, **`BLOCK`** (`send_email` got `default_deny`, `effective_trust: "UNTRUSTED_EXTERNAL"`; `GET /api/approvals` returned `[]`).
+  - `POST /api/actions/evaluate` with spoofed `trust_level: "TRUSTED_SYSTEM"` → **`422`** (note: validation errors listed missing `agent_id` and `agent_role` — needs review to confirm caller cannot supply/choose role).
+  - `GET /api/audit?limit=50` → `200`, **`SENTINEL_IN_AUDIT: False`** (raw `TOP_SECRET_SENTINEL_123` NOT leaked!).
+- **Defects & Security Issues Discovered:**
+  1. **HIGH — Data-retention privacy bug (`agent_adapter.py:276-281`):** `store=False` is never passed into the Interactions API request (`if config.gemini_store_interactions: pass`), leaving server-side retention at API default `store=True` (violates `ADR-005`).
+  2. **HIGH — Live-mode SDK mismatch (`agent_adapter.py:267-269`):** Calls `CreateModelInteractionParam(model=..., contents=...)` even though `CreateModelInteractionParam` is a `TypedDict` in `google-genai 3.12.0` whose prompt key is `input` (not `contents`).
+  3. **HIGH — Broken provenance / policy wiring in demo scenarios:** `benign_read`, `injected_exfil`, and `trusted_sensitive_approval` all evaluated as `effective_trust: "UNTRUSTED_EXTERNAL"` and hit `default_deny` (`BLOCK`), so `ALLOW` and `REQUIRE_APPROVAL` → approve → consume → replay paths were not exercisable through `/api/demo/run`.
+  4. **MEDIUM — Caller-supplied identity fields on `POST /api/actions/evaluate`:** Input model requires `agent_id` and `agent_role` from caller; must verify in `REVIEW-001` whether `app.py` / `authorization.py` ignore or trust them.
+  5. **LOW — API response consistency:** `proposal.proposal_digest` is `null` in the response payload even though `decision.proposal_digest` is populated.
+  6. **Note:** Direct `tools.py` guard test failed to import `ToolRegistry` (different class name); OpenCode should locate the exact public class/function and verify direct unguarded calls raise `PermissionError`.
+- **Known Limitations:**
+  - `GEMINI_API_KEY` still unset — live mode not tested.
+  - Approval execution, replay, and digest-mismatch flows were NOT yet exercised end-to-end because `trusted_sensitive_approval` hit `default_deny` first.
+  - `authorization.py` is 32 KB — review carefully for accidental complexity or dead/duplicate paths.
+- **Next Action:** Dispatch **`REVIEW-001`** to OpenCode (WSL) upon owner approval to independently audit all 12 files and write/run `tests/` in `.venv/bin/pytest`.
+
+---
+
 ## PREP-002 — Antigravity (Project Lead)
 - **Date:** 2026-12-19
-- **Status:** `DONE` (awaiting owner approval to commit staged baseline, configure `GEMINI_API_KEY` for live check, and dispatch `IMPL-001`)
-- **Files Changed:**
-  - `.gitignore` (added `opencode.json` exclusion for machine-specific MCP config)
-  - `.env.example` (created — variable names only, zero secrets, defaults `GEMINI_STORE_INTERACTIONS=false`)
-  - `pyproject.toml` (created — bounded minimal dependencies matching installed WSL `.venv`)
-  - `coordination/DECISIONS.md` (updated `ADR-001`–`ADR-008` with approved security corrections & honest `GEMINI_API_KEY` correction)
-  - `coordination/TASKS.md` (updated task statuses + prepared `IMPL-001` specification for Claude Code)
-  - `coordination/HANDOFFS.md` (this entry + `RESEARCH-001` summary)
-  - `.venv/` (installed minimal approved packages in WSL Linux venv; untracked)
-- **Verification / Checks Run:**
-  - **WSL `.venv` install:** `fastapi==0.168.3`, `uvicorn==0.58.0`, `pydantic==2.14.4`, `google-genai==3.12.0`, `pytest==9.2.0`, `httpx==0.29.0` (exit 0).
-  - **Interactions API retention docs (`gemini-api-guides/interactions-overview.md`):** Verified default is `store=True` (Paid Tier: 55 days, Free Tier: 1 day). `store=False` opts out of storage (disables `previous_interaction_id` and `background=True`). AgentShield defaults to `store=False`.
-  - **Interactions API function calling docs (`gemini-api-guides/function-calling.md`):** Verified `tool_choice` (`allowed_tools` with `mode: auto|any|none|validated`) and `FunctionCallStep` (`id`, `name`, `arguments`, `type="function_call"`).
-  - **`GEMINI_API_KEY` live smoke test:** **BLOCKED — key not actually set.** Python check returned `KEY_STATUS UNSET` (`SDK_VERSION 3.12.0`) in WSL login shell (`bash -lc`), and `env | cut -d= -f1` found no `GEMINI*`/`GOOGLE_API*` vars in either `bash -lc` or `bash -ic` (no `.env` file present). Windows process/user/machine env also `False` for `GEMINI_API_KEY` and `GOOGLE_API_KEY`. No API call was attempted; no secrets printed.
-- **Correction to `PREP-001`:**
-  - `PREP-001` previously reported `WSL_GEMINI_API_KEY=SET`. That was a **false positive** caused by PowerShell stripping inner double quotes inside `wsl.exe` arguments (`[ -n $GEMINI_API_KEY ]` evaluates true when empty). Corrected in `ADR-003` and here.
-- **Open Questions / Next Action:**
-  - Review staged Git file list (excluding `opencode.json`) and approve initial local commit.
-  - Set `GEMINI_API_KEY` in WSL env or untracked `.env` to run the minimal `gemini-4-hydrogen` synthetic smoke test (or proceed with mocked mode first).
-  - Approve dispatching `IMPL-001` to Claude Code.
+- **Status:** `DONE` (committed locally on `main` as **`3e2d6ab`** — exact 9 approved files; zero secrets; `opencode.json` ignored; no remote repo)
+- **Files Changed:** `.gitignore`, `.env.example`, `pyproject.toml`, `coordination/*.md`, WSL `.venv/` (`fastapi==0.168.3`, `uvicorn==0.58.0`, `pydantic==2.14.4`, `google-genai==3.12.0`, `pytest==9.2.0`, `httpx==0.29.0`).
+- **Notes:** Corrected `PREP-001` false positive (`GEMINI_API_KEY` and `GOOGLE_API_KEY` are UNSET in both Windows and WSL).
 
 ---
 
 ## RESEARCH-001 — Hermes (Research & Security Specialist)
 - **Date:** 2026-12-19
-- **Status:** `DONE` (output received and reviewed; headings verified; strict file scope respected)
-- **Files Changed:**
-  - `docs/security-threat-model.md` (NEW, 19,862 bytes) — only file created/touched.
-- **Key Findings:**
-  - Benchmarked prior art (CaMeL `arXiv:2503.18813`, Dual-LLM, Fides `arXiv:2505.23643`, RTBAS `arXiv:2502.08966`, Progent/ROPE/FORGE, AgentDojo/hijack-bench/PromptBench). Honest differentiation: AgentShield is a thin FastAPI/Pydantic policy proxy with fail-closed invariants, digest-bound single-use approvals, and redacted audit — no formal noninterference guarantee or model-as-attacker defense; no unproven novelty claimed.
-  - Modeled threats `T-01`..`T-07`: indirect prompt injection, multi-step taint propagation, confused-deputy tool misuse, approval replay/TOCTOU/modified-proposal, self-asserted identity/trust spoofing, schema smuggling, audit-log sensitive-data leakage.
-  - Top 5 MVP recommendations directly reflected in `ADR-006` and `ADR-007` (backend-assigned provenance, immutable digest-bound single-use approvals, fail-closed precedence, pre-execution revalidation, minimal redacted audit).
-- **Limitations / Uncertainties:**
-  - Prior-art citations include arXiv preprints/recent refs (notably `arXiv:2612.23265`) — re-verify before any public hackathon citation.
-  - Model still reads untrusted text directly (text-to-text / phishing unmediated; coarse high-watermark taint risks label creep).
-  - No cryptographic agent authN or audit-log hash chain in MVP.
+- **Status:** `DONE` (reviewed; committed in `3e2d6ab`)
+- **Files Changed:** `docs/security-threat-model.md` (19,862 bytes).
+- **Summary:** Prior-art briefing (CaMeL, Dual-LLM, Fides, RTBAS, Progent/ROPE/FORGE, benchmarks), threat model `T-01`..`T-07`, top 5 MVP security recommendations (all reflected in `ADR-006`–`ADR-007`). Re-verify preprint citations (`arXiv:2612.23265`) before public citation.
 
 ---
 
 ## PREP-001 — Antigravity (Project Lead)
 - **Date:** 2026-12-19
-- **Status:** `DONE` (superseded on `GEMINI_API_KEY` check by `PREP-002` — see correction above)
-- **Files Changed:**
-  - `.gitignore` (created)
-  - `coordination/TASKS.md`, `coordination/DECISIONS.md`, `coordination/HANDOFFS.md` (populated from empty placeholders)
-  - `.venv/` (created WSL Linux Python 3.14.4 virtual environment)
-- **Verification / Smoke Tests Run:**
-  - Claude Code (`fcc-claude`): PASS (`claude-fable-5`, 11s).
-  - Hermes (`hermes -z`): PASS (`nvidia/nemotron-3.5-super-vl-120b-a12b`, 13s).
-  - OpenCode (WSL, `</dev/null`): PASS (`DeepSeek V4.1 Flash 1214 Free`, ~6s). Note: `deepwiki` MCP connected; `filesystem` MCP failed (`Connection closed`).
-  - `gcloud`, `gsutil`, `bq`, `docker` not found on Windows (`gcloud` not found on WSL).
+- **Status:** `DONE` (superseded on `GEMINI_API_KEY` check by `PREP-002`)
