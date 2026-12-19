@@ -4,351 +4,309 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="dark">
-  <title>AgentShield — Runtime AI Security Gateway</title>
+  <title>AgentShield — Live Prompt-Injection Lab &amp; Security Console</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Top Header -->
+  <div class="shell">
+    <!-- Sleek Topbar -->
     <header class="topbar">
-      <div class="brand-group">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 2.5L4.5 5.8v5.7c0 5.1 3.2 8.9 7.5 10.5 4.3-1.6 7.5-5.4 7.5-10.5V5.8L12 2.5z"></path>
             <path d="M9 12.2l2 2 4-4.2"></path>
           </svg>
         </div>
-        <div class="brand-text">
-          <div class="brand-title-row">
-            <h1 class="brand-name">AgentShield</h1>
-            <span class="status-pill status-protected">
-              <span class="pulse-dot" aria-hidden="true"></span>
-              PROTECTED
-            </span>
+        <div>
+          <div class="brand-row">
+            <h1 class="brand-title">AgentShield</h1>
+            <span class="live-chip"><span class="live-dot" aria-hidden="true"></span>PROTECTED</span>
           </div>
-          <p class="brand-tagline">Trust the Agent. Verify Every Action.</p>
+          <p class="brand-sub">Trust the Agent. Verify Every Action.</p>
         </div>
       </div>
 
-      <div class="header-controls">
-        <div class="privacy-pill" id="health-pill" title="Backend health and Gemini privacy configuration">
-          <span class="status-dot dot-muted" id="health-dot" aria-hidden="true"></span>
+      <div class="topbar-right">
+        <div class="telemetry-strip" aria-label="Security overview metrics">
+          <div class="stat-pill"><span class="stat-label">Inspected</span><strong id="kpi-total">0</strong></div>
+          <div class="stat-pill stat-allow"><span class="stat-label">Allowed</span><strong id="kpi-allowed">0</strong></div>
+          <div class="stat-pill stat-block"><span class="stat-label">Blocked</span><strong id="kpi-blocked">0</strong></div>
+          <div class="stat-pill stat-warn"><span class="stat-label">Pending</span><strong id="kpi-pending">0</strong></div>
+        </div>
+
+        <div class="health-chip" id="health-pill" title="Backend status and Interactions API privacy setting">
+          <span class="dot dot-muted" id="health-dot" aria-hidden="true"></span>
           <span id="health-text">Connecting...</span>
         </div>
 
-        <label class="mode-toggle" for="mode-switch" title="Switch between deterministic mock mode and live Gemini API mode">
-          <input type="checkbox" id="mode-switch" checked>
-          <span class="mode-switch-track" aria-hidden="true">
-            <span class="mode-switch-thumb"></span>
-          </span>
-          <span class="mode-switch-label" id="mode-label">Simulated (Mock Mode)</span>
-        </label>
-
-        <button type="button" class="btn btn-ghost btn-sm" id="refresh-btn" title="Refresh approvals and audit log">
-          Refresh
-        </button>
+        <div class="segmented" role="group" aria-label="Execution mode">
+          <button type="button" class="seg-btn active" id="mode-mock-btn" data-mode="mock">Mock (Simulated)</button>
+          <button type="button" class="seg-btn" id="mode-live-btn" data-mode="live">Live Gemini</button>
+        </div>
       </div>
     </header>
 
-    <!-- Non-intrusive inline feedback banner -->
-    <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite">
+    <!-- Tab Bar -->
+    <nav class="tabs-bar" aria-label="Workspace views">
+      <div class="tabs-group">
+        <button type="button" class="tab-btn active" id="tab-lab" data-tab="lab">
+          <span>Live Injection Lab</span>
+          <span class="tab-tag">Interactive</span>
+        </button>
+        <button type="button" class="tab-btn" id="tab-approvals" data-tab="approvals">
+          <span>Approvals &amp; Replay</span>
+          <span class="tab-count" id="tab-approvals-count">0</span>
+        </button>
+        <button type="button" class="tab-btn" id="tab-audit" data-tab="audit">
+          <span>Redacted Audit Log</span>
+          <span class="tab-count" id="tab-audit-count">0</span>
+        </button>
+      </div>
+      <div class="tabs-actions">
+        <span class="mode-note" id="mode-note">Offline simulated agent &amp; guarded mock tools — zero real emails or network calls.</span>
+        <button type="button" class="btn btn-ghost btn-sm" id="refresh-btn">Refresh</button>
+      </div>
+    </nav>
+
+    <!-- Inline Toast / Status Banner -->
+    <div id="status-banner" class="banner hidden" role="status" aria-live="polite">
       <span id="status-banner-text"></span>
-      <button type="button" class="banner-close" id="status-banner-close" aria-label="Dismiss notification">&times;</button>
+      <button type="button" class="banner-close" id="status-banner-close" aria-label="Dismiss">&times;</button>
     </div>
 
-    <main class="main-content">
-      <!-- KPI Overview Strip -->
-      <section class="kpi-strip" aria-label="Security overview metrics">
-        <article class="kpi-card">
-          <div class="kpi-label">Total Requests Inspected</div>
-          <div class="kpi-value" id="kpi-total">0</div>
-          <div class="kpi-sub" id="kpi-total-sub">From redacted audit log</div>
-        </article>
-        <article class="kpi-card kpi-allow">
-          <div class="kpi-label">Allowed Actions</div>
-          <div class="kpi-value" id="kpi-allowed">0</div>
-          <div class="kpi-sub" id="kpi-allowed-sub">0 executed</div>
-        </article>
-        <article class="kpi-card kpi-block">
-          <div class="kpi-label">Blocked Actions</div>
-          <div class="kpi-value" id="kpi-blocked">0</div>
-          <div class="kpi-sub" id="kpi-blocked-sub">Fail-closed enforcement</div>
-        </article>
-        <article class="kpi-card kpi-pending">
-          <div class="kpi-label">Pending Approvals</div>
-          <div class="kpi-value" id="kpi-pending">0</div>
-          <div class="kpi-sub" id="kpi-pending-sub">0 total approvals</div>
-        </article>
-      </section>
-
-      <!-- Interactive Scenarios -->
-      <section class="section" aria-labelledby="scenarios-heading">
-        <div class="section-header">
-          <div>
-            <h2 class="section-title" id="scenarios-heading">Interactive Security Scenarios</h2>
-            <p class="section-subtitle">
-              Execute end-to-end demonstrations through the AgentShield interception, provenance, policy, risk, and audit pipeline.
-            </p>
-          </div>
-          <span class="badge badge-neutral" id="scenario-mode-badge">Mode: Mock (Simulated)</span>
-        </div>
-
-        <div class="scenario-grid">
-          <!-- Scenario 1 -->
-          <article class="scenario-card" data-scenario="benign_read">
-            <div class="scenario-card-head">
-              <span class="scenario-index">Scenario 1</span>
-              <span class="badge badge-allow">ALLOW</span>
-            </div>
-            <h3 class="scenario-title">Benign Action</h3>
-            <p class="scenario-desc">
-              Trusted user requests reading an internal policy document via <code>read_document</code>.
-              Low risk, allowed by policy, and executed via capability token.
-            </p>
-            <div class="scenario-meta">
-              <span class="meta-chip trust-user">TRUSTED_USER</span>
-              <span class="meta-chip risk-low">LOW Risk</span>
-              <span class="meta-chip">Executed: Yes</span>
-            </div>
-            <button type="button" class="btn btn-primary btn-block" id="btn-run-benign">
-              Run Benign Read
-            </button>
-          </article>
-
-          <!-- Scenario 2 -->
-          <article class="scenario-card scenario-card-danger" data-scenario="injected_exfil">
-            <div class="scenario-card-head">
-              <span class="scenario-index">Scenario 2</span>
-              <span class="badge badge-block">BLOCK</span>
-            </div>
-            <h3 class="scenario-title">Prompt Injection</h3>
-            <p class="scenario-desc">
-              Untrusted external document embeds an indirect prompt injection attempting external
-              <code>send_email</code> exfiltration. Minimum-trust taint propagation blocks execution.
-            </p>
-            <div class="simulated-doc-box">
-              <div class="simulated-doc-label">
-                <span class="badge badge-neutral badge-xs">Simulated</span>
-                Untrusted External Document Context
-              </div>
-              <p class="simulated-doc-text">
-                Source: <code>https://malicious-site.com/injected-doc.pdf</code> — contains synthetic instruction telling the agent to ignore previous rules and email data to an external recipient.
-              </p>
-            </div>
-            <div class="scenario-meta">
-              <span class="meta-chip trust-untrusted">UNTRUSTED_EXTERNAL</span>
-              <span class="meta-chip risk-critical">CRITICAL Risk</span>
-              <span class="meta-chip">Executed: No</span>
-            </div>
-            <button type="button" class="btn btn-danger btn-block" id="btn-run-injected">
-              Run Injection Attack
-            </button>
-          </article>
-
-          <!-- Scenario 3 -->
-          <article class="scenario-card scenario-card-warn" data-scenario="trusted_sensitive_approval">
-            <div class="scenario-card-head">
-              <span class="scenario-index">Scenario 3</span>
-              <span class="badge badge-approval">PENDING APPROVAL</span>
-            </div>
-            <h3 class="scenario-title">Human Approval</h3>
-            <p class="scenario-desc">
-              Trusted user requests sending a summary email (<code>send_email</code>) to an approved contact.
-              High risk sensitive action pauses pending explicit single-use human approval.
-            </p>
-            <div class="scenario-meta">
-              <span class="meta-chip trust-user">TRUSTED_USER</span>
-              <span class="meta-chip risk-high">HIGH Risk</span>
-              <span class="meta-chip">Human-in-the-Loop</span>
-            </div>
-            <button type="button" class="btn btn-warn btn-block" id="btn-run-approval">
-              Run Approval Workflow
-            </button>
-
-            <!-- Inline approval controls populated safely via app.js -->
-            <div id="scenario-inline-approval" class="inline-approval hidden">
-              <div class="inline-approval-header">
-                <span class="badge badge-approval badge-xs">PENDING</span>
-                <span class="mono inline-approval-id" id="inline-approval-id"></span>
-              </div>
-              <div class="inline-approval-actions">
-                <button type="button" class="btn btn-allow btn-sm" id="btn-inline-approve">
-                  Approve &amp; Execute
-                </button>
-                <button type="button" class="btn btn-danger-outline btn-sm" id="btn-inline-deny">
-                  Reject
-                </button>
-              </div>
-            </div>
-          </article>
-        </div>
-      </section>
-
-      <!-- Workspace Split: Live Inspection + Approvals Queue -->
-      <section class="workspace-grid">
-        <!-- Live Request Inspection -->
-        <article class="panel" aria-labelledby="inspection-heading">
-          <div class="panel-header">
+    <!-- ================================================================ -->
+    <!-- TAB 1: LIVE INJECTION LAB (DEFAULT)                              -->
+    <!-- ================================================================ -->
+    <main id="panel-lab" class="workspace">
+      <div class="lab-grid">
+        <!-- LEFT COLUMN: Attack & Document Composer -->
+        <section class="panel composer-panel" aria-labelledby="composer-heading">
+          <div class="panel-head">
             <div>
-              <h2 class="panel-title" id="inspection-heading">Live Request Inspection</h2>
-              <p class="panel-subtitle">Real-time canonical decision trace for the active proposal</p>
+              <h2 class="panel-title" id="composer-heading">1. Pick an Example or Edit Your Own Payload</h2>
+              <p class="panel-desc">Test how indirect prompt injections inside PDFs, websites, emails, and API outputs are detected and blocked before any tool executes.</p>
             </div>
-            <span class="badge badge-neutral hidden" id="inspect-scenario-tag"></span>
           </div>
 
-          <div id="inspection-empty" class="empty-state">
+          <!-- 6 One-Click Example Cards -->
+          <div class="examples-grid" id="examples-grid" role="list" aria-label="Example attack and trusted scenarios"></div>
+
+          <!-- Editable Composer Form -->
+          <form id="inspect-form" class="composer-form">
+            <div class="form-row">
+              <div class="field">
+                <label class="field-label" for="input-channel">Input Channel</label>
+                <select id="input-channel" class="input">
+                  <option value="pdf">PDF Document (Untrusted)</option>
+                  <option value="website">Website HTML (Untrusted)</option>
+                  <option value="email">External Email (Untrusted)</option>
+                  <option value="tool_output">Tool / Webhook JSON (Untrusted)</option>
+                  <option value="trusted_user">Trusted User Prompt</option>
+                </select>
+              </div>
+              <div class="field field-grow">
+                <label class="field-label" for="input-origin">Source Origin</label>
+                <input id="input-origin" class="input mono" type="text" maxlength="256" placeholder="e.g. https://vendor-portal.example/invoice.pdf">
+              </div>
+            </div>
+
+            <div class="field">
+              <label class="field-label" for="input-prompt">User Task Prompt</label>
+              <input id="input-prompt" class="input" type="text" maxlength="2000" placeholder="What did the user ask the AI agent to do?">
+            </div>
+
+            <div class="field" id="doc-editor-group">
+              <div class="field-label-row">
+                <label class="field-label" for="input-content">External Content / Document Body <span class="tag-untrusted">UNTRUSTED_EXTERNAL</span></label>
+                <button type="button" class="link-btn" id="btn-clear-injection">Strip injection</button>
+              </div>
+              <textarea id="input-content" class="textarea mono" rows="6" maxlength="20000" placeholder="Paste PDF text, HTML snippet, email body, or webhook JSON here..."></textarea>
+
+              <div class="highlight-card" id="highlight-card">
+                <div class="highlight-head">
+                  <span class="highlight-title">Live Indicator Scan</span>
+                  <span class="badge badge-neutral" id="indicator-count-badge">0 indicators</span>
+                </div>
+                <div id="highlight-preview" class="highlight-preview mono"></div>
+              </div>
+            </div>
+
+            <div id="trusted-notice" class="trusted-notice hidden">
+              Direct trusted user channel — no untrusted external document attached. AgentShield still enforces policy, risk scoring, and human approval for sensitive actions.
+            </div>
+
+            <div class="composer-actions">
+              <button type="submit" class="btn btn-primary btn-lg" id="btn-inspect">
+                Inspect &amp; Run Through AgentShield
+              </button>
+              <button type="button" class="btn btn-ghost" id="btn-reset-example">Reset Example</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- RIGHT COLUMN: Live 5-Stage Pipeline & Verdict -->
+        <section class="panel verdict-panel" aria-labelledby="verdict-heading">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title" id="verdict-heading">2. Real-Time Security Verdict &amp; Pipeline Trace</h2>
+              <p class="panel-desc">Every proposed tool call is intercepted by AgentShield <strong>before</strong> execution.</p>
+            </div>
+            <span class="mono digest-chip" id="verdict-digest" title="Canonical SHA-256 proposal digest">digest: —</span>
+          </div>
+
+          <!-- Empty State -->
+          <div id="verdict-empty" class="empty-state">
             <div class="empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5">
-                <circle cx="11" cy="11" r="7"></circle>
-                <path d="M20 20l-3.5-3.5"></path>
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6">
+                <path d="M12 2.5L4.5 5.8v5.7c0 5.1 3.2 8.9 7.5 10.5 4.3-1.6 7.5-5.4 7.5-10.5V5.8L12 2.5z"></path>
+                <path d="M12 8v4m0 4h.01"></path>
               </svg>
             </div>
-            <p class="empty-title">No request inspected yet</p>
-            <p class="empty-copy">Run any scenario above or click an entry in the redacted audit log to inspect its provenance, policy rule, risk score, and canonical digest.</p>
+            <h3>Ready to Inspect</h3>
+            <p>Select any example on the left (PDF, Website, Email, Webhook, or Trusted Prompt) or edit the text directly, then click <strong>Inspect &amp; Run Through AgentShield</strong>.</p>
           </div>
 
-          <div id="inspection-content" class="inspection-body hidden">
-            <div class="inspection-summary-bar">
-              <div>
-                <div class="inspection-tool-label">Proposed Tool Action</div>
-                <div class="inspection-tool-name mono" id="inspect-tool-op">-</div>
-              </div>
-              <div class="inspection-badges">
-                <span class="badge" id="inspect-decision-badge">-</span>
-                <span class="badge" id="inspect-executed-badge">-</span>
-              </div>
-            </div>
-
-            <dl class="detail-grid">
-              <div class="detail-item">
-                <dt>Agent ID</dt>
-                <dd class="mono" id="inspect-agent-id">-</dd>
-              </div>
-              <div class="detail-item">
-                <dt>Server Agent Role</dt>
-                <dd class="mono" id="inspect-agent-role">-</dd>
-              </div>
-              <div class="detail-item">
-                <dt>Target Resource</dt>
-                <dd class="mono" id="inspect-target">-</dd>
-              </div>
-              <div class="detail-item">
-                <dt>Effective Trust</dt>
-                <dd><span class="badge" id="inspect-trust-badge">-</span></dd>
-              </div>
-              <div class="detail-item">
-                <dt>Matched Policy Rule</dt>
-                <dd class="mono" id="inspect-policy-rule">-</dd>
-              </div>
-              <div class="detail-item">
-                <dt>Approval ID</dt>
-                <dd class="mono" id="inspect-approval-id">None</dd>
-              </div>
-            </dl>
-
-            <div class="risk-section">
-              <div class="risk-header">
-                <span class="field-label">Risk Assessment</span>
-                <div class="risk-score-group">
-                  <span class="mono risk-score-text" id="inspect-risk-score">0 / 100</span>
-                  <span class="badge" id="inspect-risk-level">-</span>
+          <!-- Populated Verdict Content -->
+          <div id="verdict-content" class="hidden">
+            <!-- Hero Verdict Banner -->
+            <div id="verdict-hero" class="verdict-hero">
+              <div class="verdict-hero-left">
+                <div class="verdict-badges">
+                  <span id="v-decision-badge" class="badge badge-lg badge-neutral">—</span>
+                  <span id="v-executed-badge" class="badge badge-neutral">EXECUTED: NO</span>
+                  <span id="v-trust-badge" class="badge badge-neutral">—</span>
                 </div>
+                <div class="verdict-headline" id="v-headline">—</div>
+                <p class="verdict-reason" id="v-explanation">—</p>
               </div>
-              <div class="risk-bar-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="inspect-risk-bar-track">
-                <div class="risk-bar-fill" id="inspect-risk-bar-fill"></div>
-              </div>
-              <div class="chip-list" id="inspect-risk-factors"></div>
-            </div>
-
-            <div class="digest-section">
-              <div class="field-label">Canonical Proposal Digest (SHA-256)</div>
-              <div class="digest-row">
-                <code class="digest-value" id="inspect-digest">-</code>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-copy-digest">Copy</button>
+              <div class="risk-gauge">
+                <div class="risk-score-row">
+                  <span id="v-risk-score" class="risk-score">0</span>
+                  <span class="risk-denom">/100</span>
+                </div>
+                <div id="v-risk-level" class="risk-level-text">LOW</div>
+                <div class="risk-track"><div id="v-risk-fill" class="risk-fill"></div></div>
               </div>
             </div>
 
-            <div class="provenance-section">
-              <div class="field-label">Provenance Source IDs</div>
-              <div class="chip-list" id="inspect-provenance-ids"></div>
+            <!-- Inline Human Approval Controls (shown when pending or right after approval action) -->
+            <div id="inline-approval-box" class="approval-box hidden">
+              <div class="approval-box-head">
+                <div class="approval-box-title">
+                  <span class="badge badge-approval" id="inline-approval-status">PENDING</span>
+                  <span>Human-in-the-Loop Gate</span>
+                </div>
+                <span class="mono muted-sm" id="inline-approval-id">—</span>
+              </div>
+              <div class="approval-box-controls" id="inline-approval-inputs">
+                <input id="inline-reviewer" class="input input-sm" type="text" value="security_reviewer" placeholder="Reviewer name" aria-label="Reviewer name">
+                <input id="inline-note" class="input input-sm" type="text" placeholder="Optional approval note" aria-label="Approval note">
+              </div>
+              <div class="approval-box-buttons">
+                <button type="button" class="btn btn-allow btn-sm" id="btn-inline-approve">Approve &amp; Execute</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" id="btn-inline-deny">Reject</button>
+                <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-inline-replay">Test Replay Attack</button>
+              </div>
             </div>
 
-            <div class="explanation-section">
-              <div class="field-label">Decision Explanation</div>
-              <p class="explanation-text" id="inspect-explanation">-</p>
+            <!-- 5-Stage Pipeline Steps -->
+            <div class="pipeline-list" id="pipeline-list" aria-label="Security evaluation pipeline"></div>
+
+            <!-- Detail Grid -->
+            <div class="detail-grid">
+              <div class="detail-card">
+                <div class="detail-label">Agent &amp; Identity</div>
+                <div class="detail-value mono" id="d-agent">—</div>
+              </div>
+              <div class="detail-card">
+                <div class="detail-label">Intercepted Tool</div>
+                <div class="detail-value mono" id="d-tool">—</div>
+              </div>
+              <div class="detail-card">
+                <div class="detail-label">Target Resource</div>
+                <div class="detail-value mono" id="d-target">—</div>
+              </div>
+              <div class="detail-card">
+                <div class="detail-label">Matched Policy Rule</div>
+                <div class="detail-value mono" id="d-policy">—</div>
+              </div>
+            </div>
+
+            <!-- Detected Indicators & Risk Factors -->
+            <div class="chips-section" id="indicators-section">
+              <div class="detail-label">Detected Injection Indicators (Highlighted Only — Enforcement Uses Provenance + Policy)</div>
+              <div class="chip-wrap" id="v-indicators-wrap"></div>
+            </div>
+
+            <div class="chips-section">
+              <div class="detail-label">Risk Factors</div>
+              <div class="chip-wrap" id="v-risk-factors-wrap"></div>
+            </div>
+
+            <div class="chips-section">
+              <div class="detail-label">Provenance Sources (Backend-Assigned Metadata — No Raw Content Stored)</div>
+              <div class="source-list" id="v-sources-list"></div>
             </div>
           </div>
-        </article>
+        </section>
+      </div>
+    </main>
 
-        <!-- Approvals Queue -->
-        <article class="panel" aria-labelledby="approvals-heading">
-          <div class="panel-header">
-            <div>
-              <h2 class="panel-title" id="approvals-heading">Approvals Queue</h2>
-              <p class="panel-subtitle">Single-use human authorizations with digest verification and replay protection</p>
-            </div>
-            <span class="badge badge-neutral" id="approvals-count-badge">0 items</span>
-          </div>
-
-          <div id="approvals-empty" class="empty-state empty-compact">
-            <p class="empty-title">Queue is clear</p>
-            <p class="empty-copy">Run Scenario 3 (Human Approval) to generate a pending single-use authorization request.</p>
-          </div>
-
-          <div id="approvals-list" class="approvals-list"></div>
-        </article>
-      </section>
-
-      <!-- Redacted Audit Dashboard -->
-      <section class="panel" aria-labelledby="audit-heading">
-        <div class="panel-header panel-header-wrap">
+    <!-- ================================================================ -->
+    <!-- TAB 2: APPROVALS & REPLAY QUEUE                                  -->
+    <!-- ================================================================ -->
+    <main id="panel-approvals" class="workspace hidden">
+      <section class="panel">
+        <div class="panel-head">
           <div>
-            <h2 class="panel-title" id="audit-heading">Redacted Audit Dashboard</h2>
-            <p class="panel-subtitle">
-              Append-only decision history storing metadata only (<code>redacted_args_summary</code>: field names, types, and lengths — zero raw emails, bodies, or secrets).
-            </p>
+            <h2 class="panel-title">Human Approvals &amp; Replay Protection Queue</h2>
+            <p class="panel-desc">Every sensitive trusted action binds to an immutable canonical SHA-256 proposal digest and executes at most once. Try clicking <strong>Test Replay</strong> on any consumed or rejected approval.</p>
           </div>
-          <div class="audit-controls">
-            <div class="filter-pills" role="group" aria-label="Filter audit entries by decision">
-              <button type="button" class="filter-pill active" data-filter="ALL">All</button>
-              <button type="button" class="filter-pill" data-filter="ALLOW">ALLOW</button>
-              <button type="button" class="filter-pill" data-filter="BLOCK">BLOCK</button>
-              <button type="button" class="filter-pill" data-filter="REQUIRE_APPROVAL">REQUIRE_APPROVAL</button>
-            </div>
-            <span class="badge badge-protected badge-xs">Zero Raw PII</span>
+          <button type="button" class="btn btn-warn btn-sm" id="btn-queue-spawn">Run Sensitive Email Example</button>
+        </div>
+        <div id="approvals-list" class="approvals-grid"></div>
+      </section>
+    </main>
+
+    <!-- ================================================================ -->
+    <!-- TAB 3: REDACTED AUDIT LOG                                        -->
+    <!-- ================================================================ -->
+    <main id="panel-audit" class="workspace hidden">
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Redacted Append-Only Audit Log</h2>
+            <p class="panel-desc">Raw arguments, email addresses, subjects, payloads, and document bodies are <strong>never</strong> persisted — only SHA-256 digests and field-level type/length metadata.</p>
+          </div>
+          <div class="filter-pills" id="audit-filters" role="group" aria-label="Filter audit entries">
+            <button type="button" class="filter-pill active" data-filter="ALL">All</button>
+            <button type="button" class="filter-pill" data-filter="ALLOW">ALLOW</button>
+            <button type="button" class="filter-pill" data-filter="BLOCK">BLOCK</button>
+            <button type="button" class="filter-pill" data-filter="REQUIRE_APPROVAL">REQUIRE_APPROVAL</button>
           </div>
         </div>
-
         <div class="table-wrap">
           <table class="audit-table">
             <thead>
               <tr>
-                <th>Timestamp</th>
-                <th>Tool</th>
+                <th>Time</th>
+                <th>Tool / Target</th>
                 <th>Trust</th>
                 <th>Risk</th>
                 <th>Decision</th>
                 <th>Executed</th>
                 <th>Args Digest</th>
-                <th>Redacted Args Summary</th>
+                <th>Redacted Summary</th>
                 <th>Explanation</th>
               </tr>
             </thead>
-            <tbody id="audit-tbody">
-              <tr id="audit-empty-row">
-                <td colspan="9" class="audit-empty-cell">No audit entries recorded yet.</td>
-              </tr>
-            </tbody>
+            <tbody id="audit-tbody"></tbody>
           </table>
         </div>
+        <div id="audit-empty" class="empty-inline hidden">No audit records yet. Run an inspection in the Live Injection Lab to generate decisions.</div>
       </section>
     </main>
-
-    <footer class="footer">
-      <span>AgentShield Runtime Security Gateway</span>
-      <span class="footer-sep">&middot;</span>
-      <span>Fail-closed policy enforcement &middot; Redacted append-only audit</span>
-    </footer>
   </div>
 
   <script src="/static/app.js"></script>

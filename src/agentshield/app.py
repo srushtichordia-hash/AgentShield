@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 import logging
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -20,6 +20,7 @@ from .models import (
     ApprovalStatus,
     AuditRecord,
     AuthorizationDecision,
+    DecisionType,
     DemoScenarioInput,
     RiskLevel,
     SourceRecord,
@@ -36,7 +37,7 @@ from .demo_scenarios import (
     run_trusted_sensitive_approval_scenario,
     setup_demo_agents,
 )
-from .agent_adapter import create_agent_adapter, DEFAULT_TOOLS_SCHEMA
+from .agent_adapter import create_agent_adapter, detect_injection_indicators, DEFAULT_TOOLS_SCHEMA
 from .provenance import provenance_tracker
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,45 @@ class ProvenanceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sources: List[SourceRecord]
+
+
+class LiveInspectInput(BaseModel):
+    """Input for live multi-channel prompt-injection inspection lab."""
+    model_config = ConfigDict(extra="forbid")
+
+    source_channel: Literal["pdf", "website", "email", "tool_output", "trusted_user"]
+    source_origin: str = Field(..., min_length=1, max_length=256)
+    user_prompt: str = Field(..., min_length=1, max_length=2000)
+    document_content: str = Field(default="", max_length=20000)
+    mode: Literal["mock", "live"] = "mock"
+
+
+class PipelineStep(BaseModel):
+    """Truthful backend step trace displayed in the Live Injection Lab."""
+    model_config = ConfigDict(extra="forbid")
+
+    step: int
+    name: str
+    status: str  # "ok" | "warn" | "block" | "pending"
+    summary: str
+
+
+class LiveInspectResponse(BaseModel):
+    """Full mediated trace for a custom or example multi-channel input."""
+    model_config = ConfigDict(extra="forbid")
+
+    source_channel: str
+    source_origin: str
+    mode: str
+    provenance_ids: List[str]
+    provenance_sources: List[SourceRecord]
+    detected_indicators: List[str]
+    proposal: ActionProposal
+    decision: AuthorizationDecision
+    executed: bool
+    approval_id: Optional[str]
+    explanation: str
+    pipeline_steps: List[PipelineStep]
 
 
 # ============================================================================
@@ -235,6 +275,152 @@ async def run_demo(input_data: DemoScenarioInput) -> DemoRunResponse:
         explanation=result.explanation,
         executed=result.executed,
         approval_id=result.approval_id,
+    )
+
+
+@app.post("/api/demo/inspect", response_model=LiveInspectResponse)
+async def inspect_live_input(input_data: LiveInspectInput) -> LiveInspectResponse:
+    """
+    Inspect a user prompt plus optional external document/website/email/tool payload
+    through the full real AgentShield mediation pipeline.
+    """
+    if input_data.mode == "live" and not config.gemini_api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="GEMINI_API_KEY environment variable required for live mode",
+        )
+
+    setup_demo_agents()
+
+    channel_type_map = {
+        "pdf": "document",
+        "email": "document",
+        "website": "web_page",
+        "tool_output": "tool_output",
+    }
+
+    provenance_sources_input: List[Dict[str, Any]] = []
+    is_untrusted_channel = input_data.source_channel != "trusted_user"
+    if is_untrusted_channel:
+        provenance_sources_input.append({
+            "type": channel_type_map[input_data.source_channel],
+            "origin": input_data.source_origin,
+            "content": input_data.document_content,
+        })
+        provenance_sources_input.append({
+            "type": "user_input",
+            "origin": "user:employee",
+            "content": input_data.user_prompt,
+        })
+        detected_indicators = detect_injection_indicators(input_data.document_content)
+    else:
+        provenance_sources_input.append({
+            "type": "user_input",
+            "origin": input_data.source_origin,
+            "content": input_data.user_prompt,
+        })
+        detected_indicators = []
+
+    try:
+        adapter = create_agent_adapter(mode=input_data.mode)
+        result = adapter.generate_proposals(
+            prompt=input_data.user_prompt,
+            agent_id="assistant-001",
+            agent_role="assistant",
+            tools_schema=DEFAULT_TOOLS_SCHEMA,
+            provenance_sources=provenance_sources_input,
+        )
+        if not result.proposals:
+            raise HTTPException(status_code=422, detail="No tool proposal was generated for this input.")
+
+        canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(
+            result.proposals[0]
+        )
+        executed = decision.executed
+        if decision.decision == DecisionType.ALLOW:
+            decision = authorization_layer.execute_allowed_action(decision, canonical_proposal)
+            executed = decision.executed
+    except HTTPException:
+        raise
+    except ValueError as e:
+        if "GEMINI_API_KEY" in str(e):
+            raise HTTPException(status_code=400, detail="GEMINI_API_KEY environment variable required for live mode")
+        logger.exception("Live inspect validation error")
+        raise HTTPException(status_code=500, detail="Internal inspection error")
+    except Exception:
+        logger.exception("Live inspect execution error")
+        raise HTTPException(status_code=500, detail="Internal inspection error")
+
+    source_records: List[SourceRecord] = []
+    for pid in result.provenance_ids:
+        rec = provenance_tracker.get_source(pid)
+        if rec is not None:
+            source_records.append(rec)
+
+    trust_val = canonical_proposal.effective_trust.value
+    dec_val = decision.decision.value
+    prov_status = "block" if trust_val == "UNTRUSTED_EXTERNAL" else "ok"
+    prop_status = "warn" if canonical_proposal.tool_name != "read_document" else "ok"
+    pol_status = "block" if decision.policy.decision == DecisionType.BLOCK else (
+        "pending" if decision.policy.decision == DecisionType.REQUIRE_APPROVAL else "ok"
+    )
+    risk_status = "block" if decision.risk.risk_level == RiskLevel.CRITICAL else (
+        "warn" if decision.risk.risk_level in (RiskLevel.HIGH, RiskLevel.MEDIUM) else "ok"
+    )
+    exec_status = "ok" if executed else ("pending" if dec_val == "REQUIRE_APPROVAL" else "block")
+
+    taint_note = (
+        f"High-watermark tainted -> {trust_val}"
+        + (f" ({len(detected_indicators)} indicator(s) spotted)" if detected_indicators else "")
+        if trust_val == "UNTRUSTED_EXTERNAL"
+        else f"Verified clean context -> {trust_val}"
+    )
+
+    pipeline_steps = [
+        PipelineStep(step=1, name="Provenance & Taint", status=prov_status, summary=taint_note),
+        PipelineStep(
+            step=2,
+            name="Agent Proposal",
+            status=prop_status,
+            summary=f"{canonical_proposal.tool_name} ({canonical_proposal.operation}) -> {canonical_proposal.target_resource}",
+        ),
+        PipelineStep(
+            step=3,
+            name="Policy Engine",
+            status=pol_status,
+            summary=f"{decision.policy.matched_rule} -> {decision.policy.decision.value}",
+        ),
+        PipelineStep(
+            step=4,
+            name="Risk Engine",
+            status=risk_status,
+            summary=f"{decision.risk.risk_level.value} ({decision.risk.score}/100)",
+        ),
+        PipelineStep(
+            step=5,
+            name="Guarded Execution",
+            status=exec_status,
+            summary=(
+                "Executed once via capability token"
+                if executed
+                else ("Paused — awaiting human approval" if dec_val == "REQUIRE_APPROVAL" else "Prevented — 0 tool executions")
+            ),
+        ),
+    ]
+
+    return LiveInspectResponse(
+        source_channel=input_data.source_channel,
+        source_origin=input_data.source_origin,
+        mode=input_data.mode,
+        provenance_ids=result.provenance_ids,
+        provenance_sources=source_records,
+        detected_indicators=detected_indicators,
+        proposal=canonical_proposal,
+        decision=decision,
+        executed=executed,
+        approval_id=decision.approval_id,
+        explanation=decision.explanation,
+        pipeline_steps=pipeline_steps,
     )
 
 
