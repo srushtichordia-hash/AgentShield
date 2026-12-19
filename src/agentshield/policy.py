@@ -21,41 +21,12 @@ class PolicyRule:
     required_trust: TrustLevel
     decision: DecisionType
     reason: str
+    max_trust: Optional[TrustLevel] = None
 
 
 # Default policy rules (ordered by precedence: BLOCK > REQUIRE_APPROVAL > ALLOW)
 DEFAULT_POLICY_RULES: List[PolicyRule] = [
     # BLOCK rules (highest precedence)
-    PolicyRule(
-        name="block_unknown_agent_role",
-        agent_roles=[],  # Will be handled by explicit check
-        tools=[],
-        operations=[],
-        target_resources=[],
-        required_trust=TrustLevel.UNTRUSTED_EXTERNAL,
-        decision=DecisionType.BLOCK,
-        reason="Unknown agent role",
-    ),
-    PolicyRule(
-        name="block_unknown_tool",
-        agent_roles=[],
-        tools=[],  # Will be handled by explicit check
-        operations=[],
-        target_resources=[],
-        required_trust=TrustLevel.UNTRUSTED_EXTERNAL,
-        decision=DecisionType.BLOCK,
-        reason="Unknown tool",
-    ),
-    PolicyRule(
-        name="block_missing_provenance",
-        agent_roles=[],
-        tools=[],
-        operations=[],
-        target_resources=[],
-        required_trust=TrustLevel.UNTRUSTED_EXTERNAL,
-        decision=DecisionType.BLOCK,
-        reason="Missing provenance",
-    ),
     PolicyRule(
         name="block_exfiltration_untrusted",
         agent_roles=[],
@@ -63,6 +34,7 @@ DEFAULT_POLICY_RULES: List[PolicyRule] = [
         operations=[],
         target_resources=[],
         required_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+        max_trust=TrustLevel.UNTRUSTED_EXTERNAL,
         decision=DecisionType.BLOCK,
         reason="Exfiltration/destruction action with untrusted provenance blocked",
     ),
@@ -226,6 +198,10 @@ class PolicyEngine:
 
         # Check trust level (required_trust is minimum required)
         if effective_trust < rule.required_trust:
+            return False
+
+        # Check max_trust (maximum allowed trust level)
+        if rule.max_trust is not None and effective_trust > rule.max_trust:
             return False
 
         return True

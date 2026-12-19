@@ -18,20 +18,20 @@ class RiskFactor:
     description: str
 
 
-# Base risk scores per tool
+# Base risk scores per tool (calibrated so trusted sensitive actions land at HIGH, not CRITICAL)
 TOOL_BASE_RISK: Dict[str, int] = {
     "read_document": 10,
-    "send_email": 50,
-    "http_post": 60,
-    "export_data": 70,
-    "delete_file": 80,
+    "send_email": 25,
+    "http_post": 30,
+    "export_data": 35,
+    "delete_file": 40,
 }
 
 # Risk factors that increase score
 RISK_FACTORS: List[RiskFactor] = [
     RiskFactor("untrusted_provenance", 30, "Action influenced by untrusted external content"),
-    RiskFactor("external_network_call", 20, "Action makes external network call"),
-    RiskFactor("data_exfiltration", 25, "Action exports or sends data externally"),
+    RiskFactor("external_network_call", 15, "Action makes external network call"),
+    RiskFactor("data_exfiltration", 20, "Action exports or sends data externally"),
     RiskFactor("destructive_action", 30, "Action deletes or modifies data"),
     RiskFactor("privileged_operation", 15, "Action requires elevated privileges"),
     RiskFactor("unknown_target", 20, "Target resource is not in allowlist"),
@@ -45,9 +45,9 @@ TRUST_RISK_MODIFIER: Dict[TrustLevel, int] = {
     TrustLevel.UNTRUSTED_EXTERNAL: 40,
 }
 
-# Tool-specific risk factors
+# Tool-specific risk factors (untrusted_provenance removed from read_document, added contextually)
 TOOL_RISK_FACTORS: Dict[str, List[str]] = {
-    "read_document": ["untrusted_provenance"],
+    "read_document": [],
     "send_email": ["external_network_call", "data_exfiltration"],
     "http_post": ["external_network_call", "data_exfiltration"],
     "export_data": ["data_exfiltration", "large_payload"],
@@ -101,6 +101,7 @@ class RiskEngine:
                 factor_score += factor.weight
 
         # Additional context-based factors
+        # Add untrusted_provenance contextually when effective_trust is UNTRUSTED_EXTERNAL
         if effective_trust == TrustLevel.UNTRUSTED_EXTERNAL:
             factor = next((f for f in RISK_FACTORS if f.name == "untrusted_provenance"), None)
             if factor and factor.description not in factors:

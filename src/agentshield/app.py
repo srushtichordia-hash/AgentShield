@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from contextlib import asynccontextmanager
+import logging
+from pathlib import Path
+from typing import Any, AsyncIterator, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from .models import (
@@ -17,6 +22,7 @@ from .models import (
     AuthorizationDecision,
     DemoScenarioInput,
     RiskLevel,
+    SourceRecord,
     TrustLevel,
 )
 import uuid
@@ -32,6 +38,9 @@ from .demo_scenarios import (
 )
 from .agent_adapter import create_agent_adapter, DEFAULT_TOOLS_SCHEMA
 from .provenance import provenance_tracker
+
+logger = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 # ============================================================================
@@ -93,20 +102,46 @@ class AuditResponse(BaseModel):
     entries: List[AuditRecord]
 
 
+class ProvenanceListResponse(BaseModel):
+    """Response for registered provenance source metadata (no raw content)."""
+    model_config = ConfigDict(extra="forbid")
+
+    sources: List[SourceRecord]
+
+
 # ============================================================================
 # FastAPI App
 # ============================================================================
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Register demo agents on application startup."""
+    setup_demo_agents()
+    yield
+
 
 app = FastAPI(
     title="AgentShield",
     description="Runtime security and authorization layer for autonomous AI agents",
     version="1.0.0",
+    lifespan=lifespan,
 )
+
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 # ============================================================================
 # Endpoints
 # ============================================================================
+
+@app.get("/", include_in_schema=False)
+async def serve_index() -> FileResponse:
+    """Serve the AgentShield dashboard UI."""
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="Dashboard UI not available")
+    return FileResponse(path=str(index_path), media_type="text/html")
 
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
@@ -181,10 +216,15 @@ async def run_demo(input_data: DemoScenarioInput) -> DemoRunResponse:
             raise HTTPException(status_code=400, detail=f"Unknown scenario: {scenario}")
     except ValueError as e:
         if "GEMINI_API_KEY" in str(e):
-            raise HTTPException(status_code=400, detail=str(e))
-        raise HTTPException(status_code=500, detail=f"Demo error: {str(e)}")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Demo execution failed: {str(e)}")
+            raise HTTPException(
+                status_code=400,
+                detail="GEMINI_API_KEY environment variable required for live mode",
+            )
+        logger.exception("Demo scenario ValueError for scenario=%s mode=%s", scenario, mode)
+        raise HTTPException(status_code=500, detail="Internal demo execution error")
+    except Exception:
+        logger.exception("Demo execution failed for scenario=%s mode=%s", scenario, mode)
+        raise HTTPException(status_code=500, detail="Internal demo execution error")
 
     return DemoRunResponse(
         scenario=result.scenario,
@@ -244,10 +284,10 @@ async def evaluate_action(input_data: ActionEvaluateInput) -> ActionEvaluateResp
     )
 
     # Evaluate through authorization layer (recomputes trust, digest, policy, risk)
-    decision = authorization_layer.evaluate_proposal(proposal)
+    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(proposal)
 
     return ActionEvaluateResponse(
-        proposal=proposal,
+        proposal=canonical_proposal,
         decision=decision,
     )
 
@@ -301,6 +341,22 @@ async def get_audit(limit: int = Query(100, ge=1, le=1000)) -> AuditResponse:
     """
     entries = audit_logger.read_entries(limit=limit)
     return AuditResponse(entries=entries)
+
+
+@app.get("/api/provenance", response_model=ProvenanceListResponse)
+async def list_provenance(limit: int = Query(100, ge=1, le=1000)) -> ProvenanceListResponse:
+    """
+    Get registered provenance source metadata.
+
+    Returns metadata only (source_id, source_type, origin, trust_level,
+    content_sha256, recorded_at) — never raw content bodies.
+    """
+    sources = sorted(
+        provenance_tracker._sources.values(),
+        key=lambda s: s.recorded_at,
+        reverse=True,
+    )[:limit]
+    return ProvenanceListResponse(sources=sources)
 
 
 # ============================================================================

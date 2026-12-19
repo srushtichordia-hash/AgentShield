@@ -6,7 +6,7 @@ import copy
 import secrets
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from .models import TrustLevel
@@ -105,7 +105,7 @@ class _ToolRegistry:
         entry = _ExecutionLogEntry(
             tool_name=tool_name,
             arguments=copy.deepcopy(arguments),
-            timestamp=datetime.utcnow(),
+            timestamp=datetime.now(timezone.utc),
             capability_token=capability_token,
             executed=executed,
             result=result,
@@ -226,7 +226,7 @@ def send_email(
     """
     _require_capability(capability_token, proposal_digest, "send_email")
 
-    result = f"Email queued to {to} with subject '{subject}' (mock)"
+    result = f"Email queued (subject_len={len(subject)}, body_len={len(body)}) [mock]"
     _tool_registry.log_execution(
         "send_email",
         {"to": to, "subject": subject, "body": body},
@@ -262,7 +262,7 @@ def http_post(
     """
     _require_capability(capability_token, proposal_digest, "http_post")
 
-    result = f"POST {url} -> 200 OK (mock)"
+    result = f"POST -> 200 OK (payload_keys={len(payload) if isinstance(payload, dict) else 0}) [mock]"
     _tool_registry.log_execution(
         "http_post",
         {"url": url, "payload": payload, "headers": headers or {}},
@@ -296,7 +296,7 @@ def export_data(
     """
     _require_capability(capability_token, proposal_digest, "export_data")
 
-    result = f"Exported {dataset} as {format} (mock)"
+    result = f"Export completed (format_len={len(str(format))}) [mock]"
     _tool_registry.log_execution(
         "export_data",
         {"dataset": dataset, "format": format},
@@ -328,7 +328,7 @@ def delete_file(
     """
     _require_capability(capability_token, proposal_digest, "delete_file")
 
-    result = f"Deleted {path} (mock)"
+    result = f"Delete completed (path_len={len(str(path))}) [mock]"
     _tool_registry.log_execution(
         "delete_file",
         {"path": path},

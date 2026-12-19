@@ -26,10 +26,16 @@ class AuditLogger:
         self._ensure_log_directory()
 
     def _ensure_log_directory(self) -> None:
-        """Ensure the log directory exists."""
+        """Ensure the log directory exists with restrictive permissions (0o700)."""
         log_dir = os.path.dirname(self._log_path)
-        if log_dir and not os.path.exists(log_dir):
-            os.makedirs(log_dir, exist_ok=True)
+        if log_dir:
+            existed = os.path.exists(log_dir)
+            os.makedirs(log_dir, mode=0o700, exist_ok=True)
+            if not existed:
+                try:
+                    os.chmod(log_dir, 0o700)
+                except OSError:
+                    pass
 
     def log_decision(
         self,
@@ -110,12 +116,12 @@ class AuditLogger:
                 summary[key] = "null"
             elif isinstance(value, str):
                 summary[key] = f"str:{len(value)}"
+            elif isinstance(value, bool):
+                summary[key] = "bool"
             elif isinstance(value, int):
                 summary[key] = "int"
             elif isinstance(value, float):
                 summary[key] = "float"
-            elif isinstance(value, bool):
-                summary[key] = "bool"
             elif isinstance(value, list):
                 summary[key] = f"list:{len(value)}"
             elif isinstance(value, dict):
@@ -125,10 +131,18 @@ class AuditLogger:
         return summary
 
     def _write_record(self, record: AuditRecord) -> None:
-        """Thread-safe append to JSONL log file."""
+        """Thread-safe append to JSONL log file with 0o600 permissions."""
         with self._lock:
-            with open(self._log_path, "a", encoding="utf-8") as f:
-                f.write(record.model_dump_json() + "\n")
+            self._ensure_log_directory()
+            fd = os.open(self._log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, "a", encoding="utf-8") as f:
+                    f.write(record.model_dump_json() + "\n")
+            finally:
+                try:
+                    os.chmod(self._log_path, 0o600)
+                except OSError:
+                    pass
 
     def read_entries(self, limit: int = 100) -> List[AuditRecord]:
         """

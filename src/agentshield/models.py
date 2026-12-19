@@ -5,11 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+# Trust rank mapping for consistent total ordering
+_TRUST_RANK = {
+    "UNTRUSTED_EXTERNAL": 0,
+    "TRUSTED_USER": 1,
+    "TRUSTED_SYSTEM": 2,
+}
 
 
 class TrustLevel(str, Enum):
@@ -19,22 +27,28 @@ class TrustLevel(str, Enum):
     TRUSTED_USER = "TRUSTED_USER"
     UNTRUSTED_EXTERNAL = "UNTRUSTED_EXTERNAL"
 
-    def __ge__(self, other: TrustLevel) -> bool:
-        """Compare trust levels (UNTRUSTED_EXTERNAL is lowest)."""
-        order = {
-            TrustLevel.UNTRUSTED_EXTERNAL: 0,
-            TrustLevel.TRUSTED_USER: 1,
-            TrustLevel.TRUSTED_SYSTEM: 2,
-        }
-        return order[self] >= order[other]
+    def _rank(self) -> int:
+        return _TRUST_RANK[self.value]
+
+    def __lt__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() < other._rank()
+
+    def __le__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() <= other._rank()
 
     def __gt__(self, other: TrustLevel) -> bool:
-        order = {
-            TrustLevel.UNTRUSTED_EXTERNAL: 0,
-            TrustLevel.TRUSTED_USER: 1,
-            TrustLevel.TRUSTED_SYSTEM: 2,
-        }
-        return order[self] > order[other]
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() > other._rank()
+
+    def __ge__(self, other: TrustLevel) -> bool:
+        if not isinstance(other, TrustLevel):
+            return NotImplemented
+        return self._rank() >= other._rank()
 
 
 class DecisionType(str, Enum):
@@ -84,7 +98,7 @@ class SourceRecord(BaseModel):
     origin: str  # URL, file path, or description
     trust_level: TrustLevel
     content_sha256: str
-    recorded_at: datetime = Field(default_factory=datetime.utcnow)
+    recorded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class ActionProposal(BaseModel):
@@ -103,7 +117,7 @@ class ActionProposal(BaseModel):
     provenance_ids: List[str] = Field(default_factory=list)
     effective_trust: TrustLevel = TrustLevel.UNTRUSTED_EXTERNAL
     proposal_digest: Optional[str] = None
-    proposed_at: datetime = Field(default_factory=datetime.utcnow)
+    proposed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     def compute_digest(self) -> str:
         """Compute canonical SHA-256 digest of the proposal."""
@@ -161,7 +175,7 @@ class AuthorizationDecision(BaseModel):
     executed: bool = False
     approval_id: Optional[str] = None
     explanation: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
 class ApprovalRequest(BaseModel):
@@ -195,7 +209,7 @@ class AuditRecord(BaseModel):
     event_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     decision_id: str
     proposal_digest: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     agent_id: str
     tool_name: str
     target_resource: str
@@ -226,7 +240,7 @@ class ActionEvaluateInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     agent_id: str
-    agent_role: str
+    agent_role: Optional[str] = None
     tool_name: str
     operation: str
     target_resource: str
@@ -243,29 +257,6 @@ class ApprovalDecisionInput(BaseModel):
     expected_proposal_digest: Optional[str] = None
     reviewer: Optional[str] = None
     note: Optional[str] = None
-
-
-def create_redacted_summary(arguments: Dict[str, Any]) -> Dict[str, str]:
-    """Create a redacted summary of arguments (field names, types, lengths only)."""
-    summary = {}
-    for key, value in arguments.items():
-        if value is None:
-            summary[key] = "null"
-        elif isinstance(value, str):
-            summary[key] = f"str:{len(value)}"
-        elif isinstance(value, int):
-            summary[key] = "int"
-        elif isinstance(value, float):
-            summary[key] = "float"
-        elif isinstance(value, bool):
-            summary[key] = "bool"
-        elif isinstance(value, list):
-            summary[key] = f"list:{len(value)}"
-        elif isinstance(value, dict):
-            summary[key] = f"dict:{len(value)}"
-        else:
-            summary[key] = f"{type(value).__name__}"
-    return summary
 
 
 def compute_args_digest(arguments: Dict[str, Any]) -> str:

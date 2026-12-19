@@ -5,10 +5,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import threading
 import uuid
-from datetime import datetime
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .models import (
     ActionProposal,
@@ -36,6 +39,49 @@ from .tools import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
+# Strict per-tool argument schemas (M-04 / T-06)
+class _ReadDocumentArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    document_id: str
+
+
+class _SendEmailArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    to: str
+    subject: str
+    body: str
+
+
+class _HttpPostArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    url: str
+    payload: Dict[str, Any]
+    headers: Optional[Dict[str, str]] = None
+
+
+class _ExportDataArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    dataset: str
+    format: str = "json"
+
+
+class _DeleteFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str
+
+
+_TOOL_ARG_SCHEMAS: Dict[str, type[BaseModel]] = {
+    "read_document": _ReadDocumentArgs,
+    "send_email": _SendEmailArgs,
+    "http_post": _HttpPostArgs,
+    "export_data": _ExportDataArgs,
+    "delete_file": _DeleteFileArgs,
+}
+
+
 class AuthorizationLayer:
     """
     Central authorization layer for agent actions.
@@ -53,7 +99,10 @@ class AuthorizationLayer:
     def __init__(self) -> None:
         self._approvals: Dict[str, ApprovalRequest] = {}
         self._approval_proposals: Dict[str, ActionProposal] = {}  # approval_id -> deep-copied proposal snapshot
-        self._lock = threading.Lock()
+        self._allowed_proposals: Dict[str, ActionProposal] = {}  # decision_id -> immutable ALLOW snapshot
+        self._executed_allow_decisions: set[str] = set()  # decision_id -> already-executed ALLOW guard
+        self._canonical_proposals: Dict[str, ActionProposal] = {}  # decision_id -> evaluated canonical proposal
+        self._lock = threading.RLock()
         self._agent_registry: Dict[str, Dict[str, Any]] = {}  # agent_id -> {role, session_info}
 
     # ========================================================================
@@ -71,7 +120,7 @@ class AuthorizationLayer:
             self._agent_registry[agent_id] = {
                 "role": role,
                 "session_info": session_info or {},
-                "registered_at": datetime.utcnow(),
+                "registered_at": datetime.now(timezone.utc),
             }
 
     def get_agent_role(self, agent_id: str) -> Optional[str]:
@@ -117,6 +166,20 @@ class AuthorizationLayer:
     # ========================================================================
     # Core Evaluation Pipeline
     # ========================================================================
+
+    def evaluate_proposal_with_canonical(
+        self,
+        proposal: ActionProposal,
+    ) -> Tuple[ActionProposal, AuthorizationDecision]:
+        """Evaluate a proposal and return both the evaluated canonical proposal and decision."""
+        decision = self.evaluate_proposal(proposal)
+        with self._lock:
+            canonical = self._canonical_proposals.get(decision.decision_id)
+        if canonical is None:
+            canonical = proposal.model_copy(
+                update={"proposal_digest": decision.proposal_digest}
+            )
+        return canonical, decision
 
     def evaluate_proposal(
         self,
@@ -178,6 +241,23 @@ class AuthorizationLayer:
                 proposed_at=proposal.proposed_at,
             )
             proposal_digest = canonical_proposal.compute_digest()
+            canonical_proposal = canonical_proposal.model_copy(
+                update={"proposal_digest": proposal_digest}
+            )
+
+            # 3b. Validate tool arguments strictly (M-04 / T-06) before policy/risk evaluation
+            arg_schema = _TOOL_ARG_SCHEMAS.get(proposal.tool_name)
+            if arg_schema is not None:
+                try:
+                    arg_schema(**proposal.arguments)
+                except ValidationError:
+                    return self._create_block_decision(
+                        canonical_proposal,
+                        "fail_closed_invalid_arguments",
+                        f"Invalid arguments schema for tool '{proposal.tool_name}'",
+                        RiskLevel.HIGH,
+                        ["invalid_tool_arguments"],
+                    )
 
             # 4. Evaluate PolicyEngine
             policy_result = policy_engine.evaluate(
@@ -219,7 +299,7 @@ class AuthorizationLayer:
                 final_decision,
             )
 
-            # 8. Create authorization decision
+            # 8. Create authorization decision (immutable; handle REQUIRE_APPROVAL without mutation)
             decision = AuthorizationDecision(
                 proposal_id=proposal.proposal_id,
                 proposal_digest=proposal_digest,
@@ -235,7 +315,13 @@ class AuthorizationLayer:
             approval_id = None
             if final_decision == DecisionType.REQUIRE_APPROVAL:
                 approval_id = self._create_approval_request(decision, canonical_proposal)
-                decision.approval_id = approval_id
+                decision = decision.model_copy(update={"approval_id": approval_id})
+            elif final_decision == DecisionType.ALLOW:
+                with self._lock:
+                    self._allowed_proposals[decision.decision_id] = copy.deepcopy(canonical_proposal)
+
+            with self._lock:
+                self._canonical_proposals[decision.decision_id] = copy.deepcopy(canonical_proposal)
 
             # 10. Audit the decision (not executed yet)
             audit_logger.log_decision(
@@ -259,11 +345,11 @@ class AuthorizationLayer:
             return decision
 
         except Exception as e:
-            # FAIL CLOSED on any error
+            # FAIL CLOSED on any error (sanitized — no raw exception message leaked)
             return self._create_block_decision(
                 proposal,
                 "fail_closed_exception",
-                f"Evaluation error: {type(e).__name__}: {str(e)}",
+                f"Evaluation error ({type(e).__name__})",
                 RiskLevel.CRITICAL,
                 ["evaluation_exception"],
             )
@@ -347,6 +433,9 @@ class AuthorizationLayer:
             proposed_at=proposal.proposed_at,
         )
         proposal_digest = canonical_proposal.compute_digest()
+        canonical_proposal = canonical_proposal.model_copy(
+            update={"proposal_digest": proposal_digest}
+        )
 
         decision = AuthorizationDecision(
             proposal_id=proposal.proposal_id,
@@ -384,6 +473,9 @@ class AuthorizationLayer:
             arguments=proposal.arguments,
             explanation=decision.explanation,
         )
+
+        with self._lock:
+            self._canonical_proposals[decision.decision_id] = copy.deepcopy(canonical_proposal)
 
         return decision
 
@@ -462,8 +554,8 @@ class AuthorizationLayer:
                     f"Approval in invalid state: {approval.status.value}",
                 )
 
-            # Verify proposal digest if provided
-            if expected_proposal_digest and expected_proposal_digest != approval.proposal_digest:
+            # Verify proposal digest if provided (check is not None so "" cannot bypass)
+            if expected_proposal_digest is not None and expected_proposal_digest != approval.proposal_digest:
                 return self._create_block_decision_from_approval(
                     approval_id,
                     "proposal_digest_mismatch",
@@ -489,13 +581,17 @@ class AuthorizationLayer:
                     proposal_digest=approval.proposal_digest,
                     status=ApprovalStatus.APPROVED,
                     reviewer=reviewer,
-                    reviewed_at=datetime.utcnow(),
+                    reviewed_at=datetime.now(timezone.utc),
                     note=note,
                 )
                 self._approvals[approval_id] = updated_approval
 
-                # Execute the approved action
-                return self._execute_approved_action(approval_id, proposal_snapshot, updated_approval)
+                # Execute the approved action using an immutable copy of the snapshot
+                return self._execute_approved_action(
+                    approval_id,
+                    copy.deepcopy(proposal_snapshot),
+                    updated_approval,
+                )
 
             elif decision == "deny":
                 # Update approval status to DENIED (terminal)
@@ -506,7 +602,7 @@ class AuthorizationLayer:
                     proposal_digest=approval.proposal_digest,
                     status=ApprovalStatus.DENIED,
                     reviewer=reviewer,
-                    reviewed_at=datetime.utcnow(),
+                    reviewed_at=datetime.now(timezone.utc),
                     note=note,
                 )
                 self._approvals[approval_id] = updated_approval
@@ -542,6 +638,14 @@ class AuthorizationLayer:
         5. If any mismatch or newly disallowed -> BLOCK + audit, NEVER execute
         """
         try:
+            # Guard: only an APPROVED request may execute
+            if approval.status != ApprovalStatus.APPROVED:
+                return self._create_block_decision_from_approval(
+                    approval_id,
+                    "approval_not_approved",
+                    f"Approval status is {approval.status.value}, not APPROVED",
+                )
+
             # REVALIDATION 1: Recompute effective trust from provenance
             effective_trust, _ = self.compute_effective_trust(proposal.provenance_ids)
 
@@ -606,8 +710,9 @@ class AuthorizationLayer:
                 if proposal.tool_name in ["send_email", "http_post", "export_data", "delete_file"]:
                     final_decision = DecisionType.REQUIRE_APPROVAL
 
-            # If revalidation yields BLOCK or REQUIRE_APPROVAL -> BLOCK + audit, NEVER execute
-            if final_decision != DecisionType.ALLOW:
+            # If revalidation yields BLOCK (including CRITICAL risk drift) -> BLOCK + audit, NEVER execute.
+            # ALLOW or REQUIRE_APPROVAL (already satisfied by verified human approval with matching digest) may execute.
+            if final_decision == DecisionType.BLOCK:
                 self._mark_approval_consumed(approval_id)
                 explanation = self._build_explanation(
                     policy_result,
@@ -630,7 +735,7 @@ class AuthorizationLayer:
             return self._create_block_decision_from_approval(
                 approval_id,
                 "revalidation_exception",
-                f"Revalidation error: {type(e).__name__}: {str(e)}",
+                f"Revalidation error ({type(e).__name__})",
             )
 
     def _execute_tool(
@@ -664,30 +769,66 @@ class AuthorizationLayer:
                 f"Unknown tool: {proposal.tool_name}",
             )
 
-        # Execute tool
+        # Defense-in-depth: strictly validate tool arguments before invocation
+        arg_schema = _TOOL_ARG_SCHEMAS.get(proposal.tool_name)
+        if arg_schema is not None:
+            try:
+                arg_schema(**proposal.arguments)
+            except ValidationError:
+                self._mark_approval_consumed(approval.approval_id)
+                return self._create_block_decision_from_approval(
+                    approval.approval_id,
+                    "fail_closed_invalid_arguments",
+                    f"Invalid arguments schema for tool '{proposal.tool_name}'",
+                )
+
+        # Execute tool (separate execution outcome from audit persistence per H-08)
+        tool_executed = False
         try:
             result = tool_func(
                 capability_token=capability_token,
                 proposal_digest=approval.proposal_digest,
                 **proposal.arguments,
             )
-
-            # Mark approval as CONSUMED (single-use)
+            tool_executed = True
+        except PermissionError:
             self._mark_approval_consumed(approval.approval_id)
-
-            # Create ALLOW decision with executed=True
-            decision = AuthorizationDecision(
-                proposal_id=proposal.proposal_id,
-                proposal_digest=approval.proposal_digest,
-                decision=DecisionType.ALLOW,
-                policy=policy_result,
-                risk=risk_assessment,
-                executed=True,
-                approval_id=approval.approval_id,
-                explanation=f"Executed successfully: {result}",
+            return self._create_block_decision_from_approval(
+                approval.approval_id,
+                "execution_permission_error",
+                "Capability token verification failed",
+            )
+        except Exception as e:
+            self._mark_approval_consumed(approval.approval_id)
+            return self._create_block_decision_from_approval(
+                approval.approval_id,
+                "execution_failed",
+                f"Tool execution failed ({type(e).__name__})",
             )
 
-            # Audit the execution
+        # Mark approval as CONSUMED (single-use)
+        self._mark_approval_consumed(approval.approval_id)
+
+        # Sanitized explanation (C-06: NEVER embed raw tool results/arguments)
+        sanitized_explanation = (
+            f"Tool '{proposal.tool_name}' executed successfully "
+            f"(result_len={len(str(result))})"
+        )
+
+        # Create ALLOW decision with executed=True
+        decision = AuthorizationDecision(
+            proposal_id=proposal.proposal_id,
+            proposal_digest=approval.proposal_digest,
+            decision=DecisionType.ALLOW,
+            policy=policy_result,
+            risk=risk_assessment,
+            executed=tool_executed,
+            approval_id=approval.approval_id,
+            explanation=sanitized_explanation,
+        )
+
+        # Audit the execution in its own try/except so an audit failure never hides a real side effect (H-08)
+        try:
             audit_logger.log_decision(
                 decision_id=decision.decision_id,
                 proposal_digest=approval.proposal_digest,
@@ -705,25 +846,10 @@ class AuthorizationLayer:
                 explanation=decision.explanation,
                 approval_id=approval.approval_id,
             )
+        except Exception as audit_exc:
+            logger.error("Audit log write failed after tool execution (%s)", type(audit_exc).__name__)
 
-            return decision
-
-        except PermissionError as e:
-            # Capability token invalid - should not happen but handle
-            self._mark_approval_consumed(approval.approval_id)
-            return self._create_block_decision_from_approval(
-                approval.approval_id,
-                "execution_permission_error",
-                str(e),
-            )
-        except Exception as e:
-            # Tool execution failed
-            self._mark_approval_consumed(approval.approval_id)
-            return self._create_block_decision_from_approval(
-                approval.approval_id,
-                "execution_failed",
-                f"Tool execution failed: {type(e).__name__}: {str(e)}",
-            )
+        return decision
 
     def _mark_approval_consumed(self, approval_id: str) -> None:
         """Mark approval as CONSUMED (terminal)."""
@@ -807,17 +933,217 @@ class AuthorizationLayer:
     # Direct Execution for ALLOW decisions (with revalidation)
     # ========================================================================
 
-    def execute_allowed_action(self, decision: AuthorizationDecision) -> AuthorizationDecision:
+    def execute_allowed_action(
+        self,
+        decision: AuthorizationDecision,
+        proposal: Optional[ActionProposal] = None,
+    ) -> AuthorizationDecision:
         """
-        Execute an ALLOW decision with revalidation.
+        Execute an ALLOW decision with full pre-execution revalidation.
 
         Called after evaluate_proposal returns ALLOW.
-        Revalidates digest, policy, risk before execution.
+        Recomputes digest, policy, and risk before minting a capability token and executing.
         """
-        # For ALLOW decisions, we don't have an approval_id, so we use the decision directly
-        # But we still need the proposal - this is a simplified path
-        # In practice, the caller should have the proposal
-        return decision  # Placeholder - actual execution happens via evaluate_proposal path
+        if decision.decision != DecisionType.ALLOW:
+            return decision
+
+        if decision.executed:
+            return decision.model_copy(
+                update={
+                    "decision": DecisionType.BLOCK,
+                    "executed": False,
+                    "policy": PolicyResult(
+                        matched_rule="allow_replay_blocked",
+                        decision=DecisionType.BLOCK,
+                        reason="ALLOW decision already executed",
+                    ),
+                    "explanation": "BLOCKED: ALLOW decision replay rejected",
+                }
+            )
+
+        with self._lock:
+            if decision.decision_id in self._executed_allow_decisions:
+                return decision.model_copy(
+                    update={
+                        "decision": DecisionType.BLOCK,
+                        "executed": False,
+                        "policy": PolicyResult(
+                            matched_rule="allow_replay_blocked",
+                            decision=DecisionType.BLOCK,
+                            reason="ALLOW decision already consumed",
+                        ),
+                        "explanation": "BLOCKED: ALLOW decision replay rejected",
+                    }
+                )
+            stored = self._allowed_proposals.pop(decision.decision_id, None)
+        target_proposal = stored or (copy.deepcopy(proposal) if proposal is not None else None)
+        if target_proposal is None:
+            return decision.model_copy(
+                update={
+                    "decision": DecisionType.BLOCK,
+                    "executed": False,
+                    "policy": PolicyResult(
+                        matched_rule="fail_closed_missing_proposal",
+                        decision=DecisionType.BLOCK,
+                        reason="Proposal snapshot not available for execution revalidation",
+                    ),
+                    "explanation": "BLOCKED: Proposal snapshot missing for ALLOW execution",
+                }
+            )
+
+        try:
+            server_role = self.get_agent_role(target_proposal.agent_id)
+            if not server_role:
+                return self._create_block_decision(
+                    target_proposal,
+                    "revalidation_no_role",
+                    "Agent role no longer registered",
+                    RiskLevel.CRITICAL,
+                    ["no_role"],
+                )
+
+            effective_trust, _ = self.compute_effective_trust(target_proposal.provenance_ids)
+            canonical_proposal = ActionProposal(
+                proposal_id=target_proposal.proposal_id,
+                call_id=target_proposal.call_id,
+                agent_id=target_proposal.agent_id,
+                agent_role=server_role,
+                tool_name=target_proposal.tool_name,
+                operation=target_proposal.operation,
+                target_resource=target_proposal.target_resource,
+                arguments=target_proposal.arguments,
+                provenance_ids=sorted(target_proposal.provenance_ids),
+                effective_trust=effective_trust,
+                proposed_at=target_proposal.proposed_at,
+            )
+            current_digest = canonical_proposal.compute_digest()
+            if current_digest != decision.proposal_digest:
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "revalidation_digest_mismatch",
+                    "Proposal digest mismatch prior to ALLOW execution",
+                    RiskLevel.CRITICAL,
+                    ["digest_mismatch"],
+                )
+
+            policy_result = policy_engine.evaluate(
+                agent_role=server_role,
+                tool_name=canonical_proposal.tool_name,
+                operation=canonical_proposal.operation,
+                target_resource=canonical_proposal.target_resource,
+                effective_trust=effective_trust,
+                provenance_ids=canonical_proposal.provenance_ids,
+            )
+            risk_assessment = risk_engine.assess(
+                tool_name=canonical_proposal.tool_name,
+                operation=canonical_proposal.operation,
+                target_resource=canonical_proposal.target_resource,
+                arguments=canonical_proposal.arguments,
+                effective_trust=effective_trust,
+                provenance_ids=canonical_proposal.provenance_ids,
+            )
+            final_decision = self._combine_decisions(policy_result.decision, risk_assessment.risk_level)
+            if final_decision != DecisionType.ALLOW:
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "revalidation_failed",
+                    f"Pre-execution revalidation yielded {final_decision.value}",
+                    risk_assessment.risk_level,
+                    risk_assessment.factors,
+                )
+
+            tool_map = {
+                "read_document": read_document,
+                "send_email": send_email,
+                "http_post": http_post,
+                "export_data": export_data,
+                "delete_file": delete_file,
+            }
+            tool_func = tool_map.get(canonical_proposal.tool_name)
+            if not tool_func:
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "unknown_tool_at_execution",
+                    f"Unknown tool: {canonical_proposal.tool_name}",
+                    RiskLevel.CRITICAL,
+                    ["unknown_tool"],
+                )
+
+            arg_schema = _TOOL_ARG_SCHEMAS.get(canonical_proposal.tool_name)
+            if arg_schema is not None:
+                try:
+                    arg_schema(**canonical_proposal.arguments)
+                except ValidationError:
+                    return self._create_block_decision(
+                        canonical_proposal,
+                        "fail_closed_invalid_arguments",
+                        f"Invalid arguments schema for tool '{canonical_proposal.tool_name}'",
+                        RiskLevel.HIGH,
+                        ["invalid_tool_arguments"],
+                    )
+
+            with self._lock:
+                if decision.decision_id in self._executed_allow_decisions:
+                    return self._create_block_decision(
+                        canonical_proposal,
+                        "allow_replay_blocked",
+                        "ALLOW decision already consumed",
+                        RiskLevel.CRITICAL,
+                        ["allow_replay"],
+                    )
+                self._executed_allow_decisions.add(decision.decision_id)
+
+            token = _create_capability_token(current_digest, canonical_proposal.tool_name)
+            result = tool_func(
+                capability_token=token,
+                proposal_digest=current_digest,
+                **canonical_proposal.arguments,
+            )
+
+            sanitized_explanation = (
+                f"Tool '{canonical_proposal.tool_name}' executed successfully "
+                f"(result_len={len(str(result))})"
+            )
+            exec_decision = AuthorizationDecision(
+                proposal_id=canonical_proposal.proposal_id,
+                proposal_digest=current_digest,
+                decision=DecisionType.ALLOW,
+                policy=policy_result,
+                risk=risk_assessment,
+                executed=True,
+                approval_id=None,
+                explanation=sanitized_explanation,
+            )
+
+            try:
+                audit_logger.log_decision(
+                    decision_id=exec_decision.decision_id,
+                    proposal_digest=current_digest,
+                    agent_id=canonical_proposal.agent_id,
+                    tool_name=canonical_proposal.tool_name,
+                    target_resource=canonical_proposal.target_resource,
+                    effective_trust=effective_trust,
+                    provenance_ids=canonical_proposal.provenance_ids,
+                    policy_rule=policy_result.matched_rule,
+                    risk_level=risk_assessment.risk_level,
+                    risk_factors=risk_assessment.factors,
+                    decision=DecisionType.ALLOW,
+                    executed=True,
+                    arguments=canonical_proposal.arguments,
+                    explanation=sanitized_explanation,
+                )
+            except Exception as audit_exc:
+                logger.error("Audit log write failed after ALLOW execution (%s)", type(audit_exc).__name__)
+
+            return exec_decision
+        except Exception as e:
+            return self._create_block_decision(
+                target_proposal,
+                "execution_failed",
+                f"Execution error ({type(e).__name__})",
+                RiskLevel.CRITICAL,
+                ["execution_exception"],
+            )
 
 
 # Global authorization layer instance

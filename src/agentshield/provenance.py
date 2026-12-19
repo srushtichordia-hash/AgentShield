@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from .models import SourceRecord, SourceType, TrustLevel
@@ -128,6 +128,7 @@ class ProvenanceTracker:
         Compute effective trust level using high-watermark propagation.
 
         Any UNTRUSTED_EXTERNAL source makes the effective trust UNTRUSTED_EXTERNAL.
+        Returns UNTRUSTED_EXTERNAL if source_ids is empty or any source ID is unknown.
         """
         if not source_ids:
             return TrustLevel.UNTRUSTED_EXTERNAL
@@ -167,6 +168,7 @@ class ProvenanceTracker:
         Generate human-readable explanation of trust computation.
 
         Returns a clear trace showing how effective trust was derived.
+        Agrees 100% with compute_effective_trust.
         """
         if not source_ids:
             return "No provenance sources provided; defaulting to UNTRUSTED_EXTERNAL"
@@ -176,14 +178,20 @@ class ProvenanceTracker:
             missing = set(source_ids) - {s.source_id for s in sources}
             return f"Missing provenance records for: {', '.join(missing)}; defaulting to UNTRUSTED_EXTERNAL"
 
-        # Check for untrusted sources
+        # Check for untrusted sources (matches compute_effective_trust logic)
         untrusted = [s for s in sources if s.trust_level == TrustLevel.UNTRUSTED_EXTERNAL]
         if untrusted:
             details = ", ".join(f"{s.source_id} ({s.source_type.value}: {s.origin})" for s in untrusted)
             return f"UNTRUSTED_EXTERNAL due to tainted sources: {details}"
 
-        trusted_user = [s for s in sources if s.trust_level == TrustLevel.TRUSTED_USER]
-        if trusted_user:
+        # Find minimum trust level (same logic as compute_effective_trust)
+        min_trust = TrustLevel.TRUSTED_SYSTEM
+        for s in sources:
+            if s.trust_level < min_trust:
+                min_trust = s.trust_level
+
+        if min_trust == TrustLevel.TRUSTED_USER:
+            trusted_user = [s for s in sources if s.trust_level == TrustLevel.TRUSTED_USER]
             details = ", ".join(f"{s.source_id} ({s.source_type.value}: {s.origin})" for s in trusted_user)
             return f"TRUSTED_USER from sources: {details}"
 
