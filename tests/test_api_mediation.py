@@ -71,7 +71,7 @@ def _create_approval(layer: AuthorizationLayer, **proposal_overrides):
         target_resource="internal",
         arguments={"document_id": "internal:policy"},
         provenance_ids=[source.source_id],
-        effective_trust=TrustLevel.TRUSTED_SYSTEM,
+        effective_trust=TrustLevel.TRUSTED_USER,
     )
     base.update(proposal_overrides)
     proposal = ActionProposal(**base)
@@ -155,9 +155,24 @@ def test_demo_injected_exfil_is_not_executed_and_taint_is_explained(client, demo
 def test_demo_benign_read_executed_flag_requires_actual_tool_call(client, demo_agents, monkeypatch):
     """Even when evaluation is forced to ALLOW, executed=True must mean a real tool call."""
     def forced_allow(proposal):
+        server_role = app_module.authorization_layer.get_agent_role(proposal.agent_id) or proposal.agent_role
+        effective_trust, _ = app_module.authorization_layer.compute_effective_trust(proposal.provenance_ids)
+        canonical = ActionProposal(
+            proposal_id=proposal.proposal_id,
+            call_id=proposal.call_id,
+            agent_id=proposal.agent_id,
+            agent_role=server_role,
+            tool_name=proposal.tool_name,
+            operation=proposal.operation,
+            target_resource=proposal.target_resource,
+            arguments=proposal.arguments,
+            provenance_ids=sorted(proposal.provenance_ids),
+            effective_trust=effective_trust,
+            proposed_at=proposal.proposed_at,
+        )
         return AuthorizationDecision(
             proposal_id=proposal.proposal_id,
-            proposal_digest=proposal.compute_digest(),
+            proposal_digest=canonical.compute_digest(),
             decision=DecisionType.ALLOW,
             policy=PolicyResult(matched_rule="forced_allow", decision=DecisionType.ALLOW, reason="forced"),
             risk=RiskAssessment(risk_level=RiskLevel.LOW, score=10, factors=[]),

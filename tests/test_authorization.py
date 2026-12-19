@@ -202,7 +202,11 @@ def test_require_approval_creates_approval_and_sets_id(registered_layer, monkeyp
 
 
 def test_process_approval_approve_does_not_deadlock(registered_layer):
-    proposal = _proposal()
+    source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
+    proposal = _proposal(
+        provenance_ids=[source.source_id],
+        effective_trust=TrustLevel.TRUSTED_USER,
+    )
     approval_id, _ = _create_pending(registered_layer, proposal)
 
     thread, box = _run_with_timeout(
@@ -262,7 +266,7 @@ def test_approval_lifecycle_with_reentrant_lock_executes_once_and_replay_blocks(
         agent_id="system-001",
         agent_role="system",
         provenance_ids=[source.source_id],
-        effective_trust=TrustLevel.TRUSTED_SYSTEM,
+        effective_trust=TrustLevel.TRUSTED_USER,
     )
     approval_id, _ = _create_pending(layer, proposal)
 
@@ -305,7 +309,7 @@ def test_approved_sensitive_action_executes_after_approval():
         target_resource="approved_contacts",
         arguments={"to": "manager@company.com", "subject": "report", "body": "summary"},
         provenance_ids=[source.source_id],
-        effective_trust=TrustLevel.TRUSTED_SYSTEM,
+        effective_trust=TrustLevel.TRUSTED_USER,
     )
     approval_id, _ = _create_pending(layer, proposal)
 
@@ -318,8 +322,9 @@ def test_approved_sensitive_action_executes_after_approval():
 
 def test_execute_allowed_action_actually_executes_tool(registered_layer):
     source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
-    proposal = _proposal(provenance_ids=[source.source_id], effective_trust=TrustLevel.TRUSTED_SYSTEM)
-    decision = _decision(proposal, proposal.compute_digest(), decision=DecisionType.ALLOW)
+    proposal = _proposal(provenance_ids=[source.source_id], effective_trust=TrustLevel.TRUSTED_USER)
+    decision = registered_layer.evaluate_proposal(proposal)
+    assert decision.decision == DecisionType.ALLOW
 
     result = registered_layer.execute_allowed_action(decision)
 
