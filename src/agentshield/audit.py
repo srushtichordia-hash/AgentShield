@@ -1,0 +1,164 @@
+"""Append-only redacted JSONL Audit Logger."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from .models import AuditRecord, DecisionType, RiskLevel, TrustLevel
+from .config import config
+
+
+class AuditLogger:
+    """
+    Append-only redacted JSONL audit logger.
+
+    Records every decision and execution outcome with full traceability
+    but zero PII/secrets exposure (field names, types, lengths only).
+    """
+
+    def __init__(self, log_path: Optional[str] = None) -> None:
+        self._log_path = log_path or config.audit_log_path
+        self._lock = threading.Lock()
+        self._ensure_log_directory()
+
+    def _ensure_log_directory(self) -> None:
+        """Ensure the log directory exists."""
+        log_dir = os.path.dirname(self._log_path)
+        if log_dir and not os.path.exists(log_dir):
+            os.makedirs(log_dir, exist_ok=True)
+
+    def log_decision(
+        self,
+        decision_id: str,
+        proposal_digest: str,
+        agent_id: str,
+        tool_name: str,
+        target_resource: str,
+        effective_trust: TrustLevel,
+        provenance_ids: List[str],
+        policy_rule: str,
+        risk_level: RiskLevel,
+        risk_factors: List[str],
+        decision: DecisionType,
+        executed: bool,
+        arguments: Dict[str, Any],
+        explanation: str,
+        approval_id: Optional[str] = None,
+    ) -> AuditRecord:
+        """
+        Log an authorization decision and execution outcome.
+
+        Args:
+            decision_id: Unique decision identifier
+            proposal_digest: Canonical SHA-256 of the proposal
+            agent_id: Agent identifier
+            tool_name: Tool name from proposal
+            target_resource: Target resource from proposal
+            effective_trust: Computed effective trust level
+            provenance_ids: List of provenance source IDs
+            policy_rule: Matched policy rule name
+            risk_level: Assessed risk level
+            risk_factors: List of risk factor descriptions
+            decision: Authorization decision (ALLOW/BLOCK/REQUIRE_APPROVAL)
+            executed: Whether the action was actually executed
+            arguments: Original arguments (will be redacted)
+            explanation: Human-readable explanation
+            approval_id: Optional approval request ID
+
+        Returns:
+            The created AuditRecord
+        """
+        args_digest = self._compute_args_digest(arguments)
+        redacted_args_summary = self._create_redacted_summary(arguments)
+
+        record = AuditRecord(
+            decision_id=decision_id,
+            proposal_digest=proposal_digest,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            target_resource=target_resource,
+            effective_trust=effective_trust,
+            provenance_ids=provenance_ids,
+            policy_rule=policy_rule,
+            risk_level=risk_level,
+            risk_factors=risk_factors,
+            decision=decision,
+            executed=executed,
+            args_digest=args_digest,
+            redacted_args_summary=redacted_args_summary,
+            explanation=explanation,
+        )
+
+        self._write_record(record)
+        return record
+
+    def _compute_args_digest(self, arguments: Dict[str, Any]) -> str:
+        """Compute SHA-256 digest of arguments."""
+        import hashlib
+        canonical_json = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical_json.encode()).hexdigest()
+
+    def _create_redacted_summary(self, arguments: Dict[str, Any]) -> Dict[str, str]:
+        """Create redacted summary: field names, types, lengths ONLY."""
+        summary = {}
+        for key, value in arguments.items():
+            if value is None:
+                summary[key] = "null"
+            elif isinstance(value, str):
+                summary[key] = f"str:{len(value)}"
+            elif isinstance(value, int):
+                summary[key] = "int"
+            elif isinstance(value, float):
+                summary[key] = "float"
+            elif isinstance(value, bool):
+                summary[key] = "bool"
+            elif isinstance(value, list):
+                summary[key] = f"list:{len(value)}"
+            elif isinstance(value, dict):
+                summary[key] = f"dict:{len(value)}"
+            else:
+                summary[key] = f"{type(value).__name__}"
+        return summary
+
+    def _write_record(self, record: AuditRecord) -> None:
+        """Thread-safe append to JSONL log file."""
+        with self._lock:
+            with open(self._log_path, "a", encoding="utf-8") as f:
+                f.write(record.model_dump_json() + "\n")
+
+    def read_entries(self, limit: int = 100) -> List[AuditRecord]:
+        """
+        Read recent audit entries (most recent first).
+
+        Args:
+            limit: Maximum number of entries to return
+
+        Returns:
+            List of AuditRecord objects, newest first
+        """
+        if not os.path.exists(self._log_path):
+            return []
+
+        entries = []
+        with open(self._log_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        data = json.loads(line)
+                        entries.append(AuditRecord(**data))
+                    except (json.JSONDecodeError, ValueError):
+                        # Skip malformed lines
+                        continue
+
+        # Return most recent first
+        entries.reverse()
+        return entries[:limit]
+
+
+# Global audit logger instance
+audit_logger = AuditLogger()
