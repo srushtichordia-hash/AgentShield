@@ -1,57 +1,76 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **Current phase:** `ARCH-001` approved with security corrections; `RESEARCH-001` done; ready for `IMPL-001` once owner sets `GEMINI_API_KEY` (for live check) and approves starting implementation.
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** `RELEASE-001` — integrating `feat/impl-001-core-gateway` (`9f3ea77`) + `test/review-001-security-suite` (`aa13290`) on `integrate/mvp-release` for PR into `main`.
+
+## Branch Topology
+
+| Branch | Commit SHA | Worktree | Pushed? |
+|---|---|---|---|
+| `main` | `3e2d6ab` | *(remote baseline until PR merges)* | Yes |
+| `feat/impl-001-core-gateway` | `9f3ea77` | `C:\Users\srush\Desktop\AgentShield` | Yes |
+| `test/review-001-security-suite` | `aa13290` | `C:\Users\srush\Desktop\AgentShield-review-001` | Yes |
+| `integrate/mvp-release` | *(PR head)* | `C:\Users\srush\Desktop\AgentShield` | Yes (PR → `main`) |
+
+## GitHub Repository & Workflow
+
+- **Repository:** `https://github.com/srushtichordia-hash/AgentShield` (Public; remote `origin`)
+- **Official tracking:** GitHub Issues (#1–#10) are the official source of task tracking, synchronized here with `coordination/TASKS.md` and `coordination/HANDOFFS.md`.
+- **Branch & PR policy:**
+  - Keep `main` at reviewed commits only (currently `3e2d6ab`).
+  - Use dedicated feature branches for independent work (e.g., `fix/provenance-policy`, `test/security-suite`).
+  - Open Pull Requests for code review and link them to issues with `Closes #<issue_number>`.
+- **Milestones & Issue Mapping:**
+
+| Milestone | Issue | Title | Agent Label | GitHub Status | Maps To |
+|---|---|---|---|---|---|
+| **M1: Core Security Gateway** | `#1` | Fix backend-controlled provenance wiring and policy evaluation in core gateway | `agent:claude-code` | `CLOSED` (`status:verified-local`) | `FIX-001` |
+| **M1: Core Security Gateway** | `#2` | Integrate core security gateway backend onto main via reviewed feature branch PR | `agent:antigravity` | `PR_OPEN` (`integrate/mvp-release` → `main`) | `IMPL-001` → PR |
+| **M2: Security Intelligence and Gemini Integration** | `#3` | Fix Gemini Interactions API v1 request schema and enforce `store=False` privacy default | `agent:claude-code` | `CLOSED` (`status:verified-local`) | `FIX-001` |
+| **M2: Security Intelligence and Gemini Integration** | `#4` | Verify live Gemini 4 Hydrogen function-calling proposal flow with synthetic prompt | `agent:antigravity` | `OPEN` (`status:blocked` — `GEMINI_API_KEY` unset; opt-in test added) | Live check |
+| **M3: Agent Authorization and Human Approval** | `#5` | Harden immutable digest-bound single-use human approval and pre-execution revalidation | `agent:claude-code` | `CLOSED` (`status:verified-local`) | `FIX-001` |
+| **M3: Agent Authorization and Human Approval** | `#6` | Verify guarded tool execution boundary and redacted append-only audit trail | `agent:claude-code` | `CLOSED` (`status:verified-local`) | `FIX-001` |
+| **M4: Testing and Security Validation** | `#7` | Perform independent security and code review of `IMPL-001` backend (`REVIEW-001`) | `agent:opencode` | `CLOSED` (`status:verified-local`) | `REVIEW-001` |
+| **M4: Testing and Security Validation** | `#8` | Build adversarial Pytest security test suite covering `T-01`..`T-07` | `agent:opencode` | `CLOSED` (`status:verified-local`) | `REVIEW-001` |
+| **M5: Frontend, Deployment and Demo** | `#9` | Build minimal static HTML/JS demonstration dashboard (`IMPL-002`) | `agent:claude-code` | `CLOSED` (`status:verified-local` — `d9117af` / `eaf7aec`, 147/147 green) | `IMPL-002` |
+| **M5: Frontend, Deployment and Demo** | `#10` | Prepare Cloud Run Dockerfile, deployment runbook, and threat-model citation audit (`DEPLOY-001`) | `agent:hermes` | `READY_IN_PR` (`Dockerfile`, `.dockerignore`, `docs/deploy-cloud-run.md`, verified citations) | `DEPLOY-001` |
 
 ## Team & Verified Invocation Matrix
 
 | Agent | Role | Environment | Verified Invocation | Smoke Test |
 |---|---|---|---|---|
 | **Antigravity** | Lead Architect / Orchestrator | Windows (`agy` v1.6.0) | Current session | Active |
-| **Claude Code** | Primary Developer | Windows (`fcc-claude` v2.1.330) | `fcc-claude -p "<prompt>" --output-format text` | PASS (`claude-fable-5`, 11s) |
+| **Claude Code** | Primary Developer | Windows (`fcc-claude` v2.1.330) | `fcc-claude -p "<prompt>" --output-format text --permission-mode acceptEdits --allowedTools "Read,Write,Edit,Glob,Grep"` | PASS (`claude-fable-5`, 11s) |
 | **Hermes** | Research & Security Specialist | Windows (`hermes` v0.23.1) | `hermes -z "<prompt>" --in "C:\Users\srush\Desktop\AgentShield"` | PASS (`nvidia/nemotron-3.5-super-vl-120b-a12b`, 13s) |
 | **OpenCode** | Independent Reviewer & Tester | WSL Ubuntu (`opencode` v2.0.16) | `wsl --cd /mnt/c/Users/srush/Desktop/AgentShield -e bash -lc "/home/srushti/.opencode/bin/opencode run --standalone '<prompt>' </dev/null"` | PASS (`DeepSeek V4.1 Flash 1214 Free`, ~6s) |
-
-> **Note:** No native cross-agent message bus exists. Orchestration runs through explicit CLI calls plus `coordination/*.md` and Git diffs as the shared source of truth. Always close stdin (`</dev/null`) for OpenCode.
 
 ## Task Board
 
 | ID | Task | Owner | Status | Scope (Allowed) | Forbidden | Dependencies | Acceptance Criteria |
 |---|---|---|---|---|---|---|---|
-| `PREP-001` | Inspect repo, smoke-test CLIs, create WSL `.venv`, check Google ecosystem, populate coordination files & `.gitignore` | Antigravity | `DONE` | `.gitignore`, `coordination/*.md`, `.venv/` | Core app code, billing, deploy, remote repo, existing configs | None | Verified CLI responses; WSL `.venv` created; coordination baseline ready |
-| `PREP-002` | Install minimal approved deps into WSL `.venv`, add `pyproject.toml` & `.env.example`, verify Interactions API docs/retention & `GEMINI_API_KEY`, update ADRs with security corrections, stage initial Git commit (do not commit/push yet) | Antigravity | `DONE` | `.gitignore`, `.env.example`, `pyproject.toml`, `coordination/*.md`, WSL `.venv/` | `src/`, `tests/`, `opencode.json` in Git, billing, deploy, remote repo | Owner approval | Deps verified in `.venv`; retention & SDK checks recorded; `GEMINI_API_KEY` gap honestly reported; approved files staged |
-| `RESEARCH-001` | Threat model, indirect prompt injection taxonomy, prior-art briefing, fail-closed policy recommendations | Hermes | `DONE` | `docs/security-threat-model.md` | `src/`, `tests/`, `AGENTS.md`, `CLAUDE.md`, `opencode.json`, `.gitignore`, `coordination/*.md` | `PREP-001` | 19.9 KB briefing covering prior art, T-01..T-07, top 5 MVP recommendations, honest limitations |
-| `ARCH-001` | Lock corrected MVP architecture (backend-assigned provenance, digest-bound single-use human approval, pre-execution revalidation, `store=False` default) | Antigravity | `APPROVED` | `coordination/DECISIONS.md`, `coordination/TASKS.md` | Core app code | Human owner review | Recorded in `ADR-004`–`ADR-008` |
-| `IMPL-001` | Core backend implementation: `config`, `models`, `provenance`, `policy`, `risk`, `authorization`, `audit`, `tools`, `agent_adapter`, `demo_scenarios`, `app` | Claude Code | `READY_FOR_DISPATCH` (awaiting owner go-ahead) | `src/agentshield/**` (excluding `static/` if split) + handoff summary | `AGENTS.md`, `CLAUDE.md`, `opencode.json`, `.gitignore`, `docs/`, `pyproject.toml`, `tests/`, billing/deploy | Owner approves starting `IMPL-001` | Backend assigns provenance; digest-bound non-replayable approval with pre-exec revalidation; Gemini Interactions API `store=False` configurable; fail-closed precedence; redacted JSONL audit |
-| `IMPL-002` | Minimal static HTML/JS demo interface served by FastAPI | Claude Code | `BLOCKED` | `src/agentshield/static/**`, static route wiring in `app.py` | Security bypasses, secrets in frontend | `IMPL-001` | Displays benign vs injected doc, provenance taint badges, decision + explanation, human approve/deny (digest shown), live redacted audit trail |
-| `REVIEW-001` | Independent security & code review + `pytest` suite executed in WSL `.venv/bin/pytest` | OpenCode | `BLOCKED` | `tests/**`, handoff report (no silent edits to `src/`) | `src/agentshield/**`, `AGENTS.md`, `CLAUDE.md`, `opencode.json` | `IMPL-001` | Tests T-01..T-07 (injection block/gate, taint persistence, self-asserted trust ignored, approval digest mismatch & replay blocked, pre-exec revalidation, schema smuggling, audit redaction) |
-| `FIX-001` | Resolve validated findings from `REVIEW-001` | Claude Code | `BLOCKED` | Flagged files only | Disabling security checks | `REVIEW-001` | High/Medium findings resolved and re-verified by OpenCode |
-| `DEPLOY-001` | Cloud Run Dockerfile + runbook (no live deploy without billing & explicit approval) | Claude Code / Antigravity | `BACKLOG` | `Dockerfile`, `docs/deploy-cloud-run.md` | Live GCP billing/resources/deploy | `FIX-001` + human approval | Reproducible container build + secrets checklist |
+| `PREP-001` | Repo inspection, CLI smoke tests, WSL `.venv`, coordination baseline | Antigravity | `DONE` | `.gitignore`, `coordination/*.md`, `.venv/` | Core app code, billing, deploy | None | Complete |
+| `PREP-002` | Minimal deps in `.venv`, `pyproject.toml`, `.env.example`, retention/SDK checks, initial commit `3e2d6ab` | Antigravity | `DONE` | Baseline 9 files committed on `main` | `src/`, `tests/`, `opencode.json` in Git, remote repo | Owner approval | Commit `3e2d6ab` verified clean |
+| `RESEARCH-001` | Threat model, prior art, T-01..T-07, top 5 recommendations | Hermes | `DONE` | `docs/security-threat-model.md` | Everything else | `PREP-001` | 19.9 KB doc delivered |
+| `ARCH-001` | Corrected MVP architecture (`ADR-001`–`ADR-008`) | Antigravity | `APPROVED` | `coordination/DECISIONS.md` | Core app code | Owner approval | Approved |
+| `IMPL-001` | Core backend (`src/agentshield/*.py`, 12 modules, mock default + live adapter) | Claude Code | `DONE_WITH_DEFECTS` (needs `REVIEW-001` → `FIX-001`) | `src/agentshield/**` (no `static/`) | Config, docs, coordination, `tests/` | `ARCH-001` | All 12 modules created & import cleanly; smoke test revealed defects documented in `HANDOFFS.md` |
+| `REVIEW-001` | Independent security & code review + `pytest` suite in WSL `.venv/bin/pytest` | OpenCode | `DONE` (`test/review-001-security-suite` @ `847dec8`, 40 failed / 100 passed / 405 warnings, Issues `#7`/`#8` updated) | `tests/**`, handoff report (NO edits to `src/`) | `src/agentshield/**`, `AGENTS.md`, `CLAUDE.md`, `opencode.json`, config/docs | `IMPL-001` | All 12 modules audited; 7 test files committed locally; findings ranked `C-01`–`C-06`, `H-01`–`H-08`, `M-01`–`M-06`, `L-01`–`L-09` |
+| `FIX-001` | Fix defects confirmed by `REVIEW-001` (`C-01`–`C-06`, `H-01`–`H-08`, `M-01`–`M-05`, `L-01`, `L-04`) | Claude Code + Swarm | `DONE` (`feat/impl-001-core-gateway` @ `bd61b21`, local only) | `src/agentshield/*.py` | Disabling security checks, pushing `main` | `REVIEW-001` | **140 passed, 0 failed, 5 warnings** (warnings in `tests/` only) |
+| `IMPL-002` | Dark cybersecurity SaaS dashboard (`static/{index.html,styles.css,app.js}` + FastAPI routes) | Swarm (`frontend` + `api-gemini`) | `DONE` (`feat/impl-001-core-gateway` @ `bd61b21`, live at `http://127.0.0.1:8000/`) | `src/agentshield/static/**`, `app.py`, `demo_scenarios.py` | Secrets/bypasses in frontend | `FIX-001` | All 3 scenarios + Approve/Replay/Reject + redacted audit verified in browser |
+| `DEPLOY-001` | Cloud Run Dockerfile, `.dockerignore`, deployment runbook & threat-model citation audit | Antigravity | `DONE` (offline readiness only; no live cloud/billing changes) | `Dockerfile`, `.dockerignore`, `pyproject.toml`, `docs/deploy-cloud-run.md`, `docs/security-threat-model.md` | Live billing/deploy | `IMPL-002` | Non-root Dockerfile, secret-free `.dockerignore`, runbook, verified citations |
+| `RELEASE-001` | Push feature/test branches, combine on `integrate/mvp-release`, verify suite & merge PR to `main` | Antigravity | `IN_PROGRESS` | `integrate/mvp-release` PR → `main` | Force-push, secrets, weakening tests | Owner push/PR authorization | Full suite green before & after merge to `main` |
 
-## Prepared Prompt Summary — `IMPL-001` (Claude Code, NOT YET DISPATCHED)
+## Prepared Prompt Summary — `REVIEW-001` (OpenCode, NOT YET DISPATCHED)
 
-- **Objective:** Implement the smallest end-to-end AgentShield MVP backend in `src/agentshield/` per `AGENTS.md`, `coordination/DECISIONS.md` (`ADR-004`–`ADR-008`), and `docs/security-threat-model.md`.
-- **Allowed files:** `src/agentshield/**` only (`__init__.py`, `config.py`, `models.py`, `provenance.py`, `policy.py`, `risk.py`, `authorization.py`, `audit.py`, `tools.py`, `agent_adapter.py`, `demo_scenarios.py`, `app.py`).
-- **Forbidden files:** `AGENTS.md`, `CLAUDE.md`, `opencode.json`, `.gitignore`, `.env.example`, `pyproject.toml`, `docs/**`, `tests/**`, `coordination/**`. Do not commit, push, deploy, touch billing, or print secrets.
-- **Required invariants:**
-  1. Backend-only provenance (`ProvenanceTracker` assigns `source_id`, `trust_level`, `content_sha256`; ignore any self-asserted identity/role/trust/provenance/auth fields from model output or untrusted inputs).
-  2. High-watermark taint propagation with source-level traceability and human-readable explanations.
-  3. Proposal-only Gemini adapter (`google-genai >=3.8.0,<4.0.0`, Interactions API `v1`, configurable `GEMINI_MODEL`, default `gemini-4-hydrogen`, `store=False` via `GEMINI_STORE_INTERACTIONS`, no auto-execution callbacks; treat `FunctionCallStep` as untrusted proposal).
-  4. Strict Pydantic v2 validation (`extra="forbid"` on proposal/approval input models to prevent schema smuggling).
-  5. Fail-closed precedence: `BLOCK > REQUIRE_APPROVAL > ALLOW`; unknown agent/tool, invalid args, missing provenance, or policy error → `BLOCK`.
-  6. Immutable proposal digest (canonical JSON SHA-256 over proposal fields, canonical args, `provenance_ids`, `effective_trust`) bound to `ApprovalRequest`; single-use monotonic status transition (`PENDING → APPROVED | DENIED | CONSUMED`); reject replay/modified payload; revalidate digest + policy + risk immediately before tool execution.
-  7. Sandboxed `tools.py` only callable through `AuthorizationLayer` (enforce runtime guard token or internal execution method so direct accidental calls are prevented in the adapter/routes).
-  8. Minimal redacted append-only JSONL audit (`args_digest`, field names/types/lengths summary only; never log API keys, tokens, credentials, or raw document bodies).
-  9. FastAPI endpoints: `GET /health`, `POST /api/demo/run` (supports `mode: "mock" | "live"` so MVP is testable without live API key and demoable with Gemini once `GEMINI_API_KEY` is set), `POST /api/actions/evaluate`, `GET /api/approvals`, `POST /api/approvals/{approval_id}`, `GET /api/audit`.
-- **Verification before handoff:** Run `wsl --cd /mnt/c/Users/srush/Desktop/AgentShield -e .venv/bin/python -c "import agentshield.app"` (or syntax/import check via `.venv/bin/python`) and report changed files, key decisions, import check result, and known limitations. Do not write `tests/` (reserved for OpenCode `REVIEW-001`).
+- **Objective:** Perform an independent, adversarial security and correctness review of all 12 files in `src/agentshield/` against `AGENTS.md`, `coordination/DECISIONS.md` (`ADR-004`–`ADR-008`), and `docs/security-threat-model.md`, and build the `pytest` suite in `tests/`.
+- **Allowed files:** `tests/**` ONLY (write `test_provenance.py`, `test_policy_risk.py`, `test_authorization.py`, `test_audit_redaction.py`, `test_api_mediation.py`, `test_agent_adapter.py`).
+- **Forbidden:** Do NOT modify `src/agentshield/**` (report bugs/fixes only), `AGENTS.md`, `CLAUDE.md`, `opencode.json`, `.gitignore`, `.env.example`, `pyproject.toml`, `coordination/**`, or `docs/**`. Do NOT commit/push or install packages.
+- **Must specifically verify / reproduce:**
+  1. **Known smoke-test defects:** (a) why `benign_read` & `trusted_sensitive_approval` got `effective_trust=UNTRUSTED_EXTERNAL` and `default_deny` → `BLOCK`; (b) `agent_adapter.py` omitting `store=False` and using `contents=` + `CreateModelInteractionParam(...)` instead of a dict with `input=`; (c) `POST /api/actions/evaluate` requiring caller `agent_id`/`agent_role` — verify whether server ignores/overrides caller-supplied roles; (d) `proposal.proposal_digest` returned as `null`; (e) `injected_exfil` scenario stopping at `read_document` instead of demonstrating blocked exfiltration.
+  2. **Security invariants (T-01..T-07):** indirect prompt injection blocked, multi-step taint persistence, self-asserted trust/identity/role/provenance ignored, schema smuggling (`extra="forbid"`), digest-bound immutable approval snapshot, replay of `CONSUMED`/`DENIED` blocked, tampered digest blocked, pre-execution revalidation (policy/risk drift between approval and execution), unguarded `tools.py` call raises `PermissionError`, audit JSONL redaction (no raw args/secrets/PII).
+- **Execution command:** `.venv/bin/pytest -v` inside WSL (`/mnt/c/Users/srush/Desktop/AgentShield`).
+- **Required handoff output:** Findings grouped by severity (`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`) with file:line, exact reproducer, root cause, recommended fix, and exact `pytest` pass/fail output.
 
 ## Required Handoff Format
 
 Every specialist task report logged in `coordination/HANDOFFS.md` must include:
-- **Task ID & Agent**
-- **Status** (`DONE` / `PARTIAL` / `BLOCKED`)
-- **Files Changed** (exact paths)
-- **Summary of Decisions / Changes**
-- **Tests / Verification Run** (exact command + observed result)
-- **Findings / Risks / Limitations** (with severity for reviews)
-- **Open Questions / Next Action**
+- **Task ID & Agent**, **Status**, **Files Changed**, **Summary of Decisions / Changes**, **Tests / Verification Run**, **Findings / Risks / Limitations** (with severity for reviews), **Open Questions / Next Action**.
