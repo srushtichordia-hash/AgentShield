@@ -397,10 +397,74 @@ class LiveInspectResponse(BaseModel):
 # FastAPI App
 # ============================================================================
 
+def _bootstrap_initial_user() -> None:
+    """Optionally create a single initial user from env / Secret Manager on startup.
+
+    Idempotent across restarts and concurrent Cloud Run instance startups:
+    never overwrites an existing user, fails closed on agent/role mismatch,
+    and never logs credentials.
+    """
+    cfg = config_module.config
+    if not cfg.bootstrap_username or not cfg.bootstrap_password:
+        return
+
+    existing_role = authorization_layer.get_agent_role(cfg.bootstrap_agent_id)
+    if existing_role is None:
+        authorization_layer.register_agent(
+            cfg.bootstrap_agent_id,
+            cfg.bootstrap_agent_role,
+        )
+    elif existing_role != cfg.bootstrap_agent_role:
+        raise ValueError(
+            "Bootstrap agent_id is already registered with a different role."
+        )
+
+    existing = storage_module.default_state_store.get_user_by_username(
+        cfg.bootstrap_username
+    )
+    if existing is not None:
+        if (
+            existing.agent_id != cfg.bootstrap_agent_id
+            or existing.agent_role != cfg.bootstrap_agent_role
+        ):
+            raise ValueError(
+                "Bootstrap user already exists with a mismatched agent_id or agent_role."
+            )
+        return
+
+    try:
+        auth_service.create_user(
+            username=cfg.bootstrap_username,
+            password=cfg.bootstrap_password,
+            agent_id=cfg.bootstrap_agent_id,
+            agent_role=cfg.bootstrap_agent_role,
+        )
+    except ValueError as exc:
+        if (
+            "already exists" in str(exc).lower()
+            and authorization_layer.get_agent_role(cfg.bootstrap_agent_id)
+            == cfg.bootstrap_agent_role
+        ):
+            raced_user = storage_module.default_state_store.get_user_by_username(
+                cfg.bootstrap_username
+            )
+            if raced_user is not None and (
+                raced_user.agent_id != cfg.bootstrap_agent_id
+                or raced_user.agent_role != cfg.bootstrap_agent_role
+            ):
+                raise ValueError(
+                    "Bootstrap user already exists with a mismatched agent_id or agent_role."
+                ) from exc
+            logger.info("Bootstrap user creation skipped (user already exists).")
+            return
+        raise
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    """Register demo agents on application startup."""
+    """Register demo agents and optional bootstrap user on application startup."""
     setup_demo_agents()
+    _bootstrap_initial_user()
     yield
 
 
