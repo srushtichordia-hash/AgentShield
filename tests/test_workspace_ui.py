@@ -819,3 +819,116 @@ def test_drafts_ui_has_zero_dangerous_sinks_and_renders_via_text_content():
             assert forbidden not in body, f"Forbidden pattern {forbidden!r} in {fn_name}()"
 
 
+def test_draft_handlers_clear_busy_and_rerender_live_buttons_in_finally():
+    js = _read_static("app.js")
+
+    def _extract_finally_block(fn_body: str, fn_name: str) -> str:
+        match = re.search(r"\bfinally\s*\{", fn_body)
+        assert match is not None, f"{fn_name}() must contain a finally block"
+        start = match.end() - 1
+        depth = 0
+        in_quote: str | None = None
+        escaped = False
+        idx = start
+        while idx < len(fn_body):
+            ch = fn_body[idx]
+            if in_quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in ('"', "'", "`"):
+                    in_quote = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return fn_body[start + 1 : idx]
+            idx += 1
+        raise AssertionError(f"Unclosed finally block in {fn_name}()")
+
+    for fn_name in (
+        "handleSaveDraft",
+        "handleDeleteDraft",
+        "handleRequestDraftSend",
+        "handleDraftApprovalDecision",
+    ):
+        body = _extract_js_function(js, fn_name)
+        finally_body = _extract_finally_block(body, fn_name)
+        assert "state.draftsBusy = false" in finally_body, (
+            f"{fn_name}() finally block must reset state.draftsBusy = false"
+        )
+        assert re.search(r"if\s*\(\s*state\.authenticated\s*\)", finally_body), (
+            f"{fn_name}() finally block must guard re-render on state.authenticated"
+        )
+        assert "renderDraftsList()" in finally_body, (
+            f"{fn_name}() finally block must call renderDraftsList() to re-render live buttons"
+        )
+
+        if fn_name == "handleSaveDraft":
+            assert re.search(
+                r"if\s*\(\s*state\.editingDraftId\s*===\s*null\s*\)\s*renderDraftsList\(\)",
+                finally_body,
+            ), (
+                "handleSaveDraft() must only call renderDraftsList() when "
+                "state.editingDraftId === null to preserve unsaved edits"
+            )
+            assert re.search(r"else\s*\{[^}]*b\.disabled\s*=\s*false", finally_body, re.S), (
+                "handleSaveDraft() must re-enable form buttons in place when editingDraftId !== null"
+            )
+
+
+def test_render_message_content_pretty_prints_json_safely():
+    js = _read_static("app.js")
+    css = _read_static("styles.css")
+
+    fn_body = _extract_js_function(js, "renderMessageContent")
+    assert "JSON.parse(" in fn_body
+    assert re.search(r"JSON\.stringify\([^,]+,\s*null\s*,\s*2\s*\)", fn_body), (
+        "renderMessageContent() must pretty-print JSON with JSON.stringify(..., null, 2)"
+    )
+    assert re.search(r'el\(\s*["\']pre["\']\s*,\s*["\']msg-json-block["\']', fn_body), (
+        "renderMessageContent() must render JSON inside <pre class='msg-json-block'>"
+    )
+    assert re.search(r'el\(\s*["\']div["\']\s*,\s*["\']msg-text["\']', fn_body), (
+        "renderMessageContent() must render prose prefix inside <div class='msg-text'>"
+    )
+    assert "textContent" in fn_body, "renderMessageContent() must assign plain text via textContent"
+    for forbidden in (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write(",
+        "eval(",
+        "new Function(",
+    ):
+        assert forbidden not in fn_body, (
+            f"Forbidden sink {forbidden!r} found in renderMessageContent()"
+        )
+
+    render_ws_body = _extract_js_function(js, "renderWorkspace")
+    assert re.search(r"msg-bubble-assistant[\s\S]{0,220}renderMessageContent\(", render_ws_body), (
+        "renderWorkspace() must call renderMessageContent() for assistant bubbles"
+    )
+    assert re.search(r"msg-bubble-tool-note[\s\S]{0,220}renderMessageContent\(", render_ws_body), (
+        "renderWorkspace() must call renderMessageContent() for tool bubbles"
+    )
+
+    for selector in (".msg-json-block", ".msg-text", ".msg-bubble", ".msg-bubble-assistant"):
+        match = re.search(rf"{re.escape(selector)}\s*\{{([^}}]*)\}}", css, re.S)
+        assert match is not None, f"CSS rule {selector} not found in styles.css"
+        block = match.group(1)
+        assert re.search(r"word-break\s*:\s*normal\b", block), (
+            f"{selector} must set word-break: normal"
+        )
+        assert re.search(r"overflow-wrap\s*:\s*break-word\b", block), (
+            f"{selector} must set overflow-wrap: break-word"
+        )
+        assert "break-all" not in block, f"{selector} must not use break-all"
+
+
+
