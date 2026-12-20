@@ -58,7 +58,35 @@ _VALID_OUTBOX_COMPLETION_STATUSES = frozenset(
         OutboxStatus.DELIVERY_UNKNOWN,
     }
 )
-_MAX_ERROR_SUMMARY_LEN = 256
+_DEFAULT_SAFE_ERROR_CODE = "EXECUTION_ERROR"
+_ALLOWED_OUTBOX_ERROR_CODES = frozenset(
+    {
+        # Safe Python exception class names
+        "PermissionError",
+        "TimeoutError",
+        "ConnectionError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "BrokenPipeError",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "RuntimeError",
+        "OSError",
+        "IOError",
+        "ValidationError",
+        "LookupError",
+        "ArithmeticError",
+        # Safe normalized error codes
+        "EXECUTION_ERROR",
+        "PERMISSION_DENIED",
+        "TOOL_TIMEOUT",
+        "DELIVERY_AMBIGUOUS",
+        "PROVIDER_ERROR",
+        "VALIDATION_ERROR",
+        "UNKNOWN_ERROR",
+    }
+)
 
 
 def _utc_now() -> datetime:
@@ -78,9 +106,21 @@ def _dump_json(value: Any) -> str:
 
 
 def _sanitize_error_summary(error_summary: Optional[str]) -> Optional[str]:
+    """Enforce a strict allowlist of safe error codes / exception class names.
+
+    Prevents raw exception messages, API keys, bearer tokens, passwords, email
+    addresses, URLs, PII, or arbitrary untrusted strings from ever entering
+    ``execution_outbox``. Any non-string or non-allowlisted value collapses to
+    ``EXECUTION_ERROR``.
+    """
     if error_summary is None:
         return None
-    return str(error_summary)[:_MAX_ERROR_SUMMARY_LEN]
+    if not isinstance(error_summary, str):
+        return _DEFAULT_SAFE_ERROR_CODE
+    cleaned = error_summary.strip()
+    if cleaned in _ALLOWED_OUTBOX_ERROR_CODES:
+        return cleaned
+    return _DEFAULT_SAFE_ERROR_CODE
 
 
 def _evaluate_approval_transition(

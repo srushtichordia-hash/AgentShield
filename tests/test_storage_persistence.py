@@ -945,3 +945,170 @@ def test_config_normalizes_valid_store_backends(monkeypatch):
 def test_create_state_store_rejects_invalid_backend():
     with pytest.raises(ValueError, match="state_store_backend"):
         create_state_store(Config(state_store_backend="invalid"))
+
+
+# ---------------------------------------------------------------------------
+# Strict allowlist error sanitization & crash-window adversarial tests
+# ---------------------------------------------------------------------------
+
+
+def test_outbox_error_summary_strict_allowlist_sqlite_and_firestore(tmp_path):
+    """Secrets, emails, credentials, URLs, and arbitrary strings collapse to EXECUTION_ERROR."""
+    db_path = tmp_path / "allowlist_outbox.db"
+    sqlite_store = SQLiteStateStore(str(db_path))
+    fs_client = _FakeFirestoreClient()
+    fs_store = FirestoreStateStore(client=fs_client, collection_prefix="allowlist_as_")
+
+    allowlisted_cases = [
+        None,
+        "PermissionError",
+        "TimeoutError",
+        "DELIVERY_AMBIGUOUS",
+        "EXECUTION_ERROR",
+        "  ConnectionError  ",
+    ]
+    adversarial_cases = [
+        ("AIzaSyFakeKey1234567890SECRET", "AIzaSyFakeKey1234567890SECRET"),
+        ("Bearer sk-live-secret-9999", "sk-live-secret-9999"),
+        ("SMTPAuthError: password=TopSecretPass!", "TopSecretPass!"),
+        ("Failed sending to ceo@company.example", "ceo@company.example"),
+        ("ConnectError: https://169.254.169.254/latest/meta-data/", "169.254.169.254"),
+        ("RuntimeError: leaked SSN 123-45-6789", "123-45-6789"),
+        ("PermissionError: token=abc123", "token=abc123"),
+        ({"secret": "dict-value-leak"}, "dict-value-leak"),
+    ]
+
+    try:
+        # Allowlisted values preserved verbatim (after strip) on both backends
+        for idx, raw in enumerate(allowlisted_cases):
+            key = f"ok-key-{idx}"
+            expected = raw.strip() if isinstance(raw, str) else None
+            sqlite_store.claim_outbox_dispatch(key, "a" * 64, "send_email")
+            sq_entry = sqlite_store.complete_outbox_dispatch(key, OutboxStatus.DELIVERY_UNKNOWN, error_summary=raw)
+            assert sq_entry.error_summary == expected
+
+            fs_store.claim_outbox_dispatch(key, "a" * 64, "send_email")
+            fs_entry = fs_store.complete_outbox_dispatch(key, OutboxStatus.DELIVERY_UNKNOWN, error_summary=raw)
+            assert fs_entry.error_summary == expected
+
+        # Adversarial values collapsed strictly to EXECUTION_ERROR; zero leaks in raw storage
+        for idx, (raw, sentinel) in enumerate(adversarial_cases):
+            key = f"bad-key-{idx}"
+            sqlite_store.claim_outbox_dispatch(key, "b" * 64, "send_email")
+            sq_entry = sqlite_store.complete_outbox_dispatch(
+                key, OutboxStatus.DELIVERY_UNKNOWN, error_summary=raw  # type: ignore[arg-type]
+            )
+            assert sq_entry.error_summary == "EXECUTION_ERROR"
+
+            fs_store.claim_outbox_dispatch(key, "b" * 64, "send_email")
+            fs_entry = fs_store.complete_outbox_dispatch(
+                key, OutboxStatus.DELIVERY_UNKNOWN, error_summary=raw  # type: ignore[arg-type]
+            )
+            assert fs_entry.error_summary == "EXECUTION_ERROR"
+
+            # Inspect raw SQLite row (column + JSON blob)
+            with sqlite3.connect(str(db_path)) as raw_conn:
+                row = raw_conn.execute(
+                    "SELECT error_summary, entry_json FROM execution_outbox WHERE idempotency_key = ?",
+                    (key,),
+                ).fetchone()
+            assert row is not None
+            assert row[0] == "EXECUTION_ERROR"
+            assert sentinel not in (row[0] or "")
+            assert sentinel not in (row[1] or "")
+
+            # Inspect raw Firestore document dict
+            fs_doc = fs_client.collection("allowlist_as_execution_outbox").document(key).get().to_dict()
+            assert fs_doc is not None
+            assert fs_doc["error_summary"] == "EXECUTION_ERROR"
+            assert sentinel not in str(fs_doc)
+    finally:
+        sqlite_store.close()
+
+
+def test_crash_between_approval_claim_and_completion_fails_closed_on_restart(tmp_path, monkeypatch):
+    """Process crash after PENDING->APPROVED + outbox DISPATCHING must fail closed on restart."""
+    db_path, log_path, store, layer = _wire_sqlite_layer(
+        tmp_path, monkeypatch, filename="crash_approval.db"
+    )
+    src = provenance_tracker.register_user_input("user:cli", b"send email")
+    prop = _make_email_proposal([src.source_id])
+    eval_dec = layer.evaluate_proposal(prop)
+    assert eval_dec.decision == DecisionType.REQUIRE_APPROVAL
+    approval_id = eval_dec.approval_id
+    digest = eval_dec.proposal_digest
+    outbox_key = f"approval:{approval_id}:{digest}"
+
+    # Simulate crash right after atomic claim, before tool completion / CONSUMED transition
+    ok, _, reason = store.transition_approval_status(
+        approval_id,
+        ApprovalStatus.PENDING,
+        ApprovalStatus.APPROVED,
+        expected_digest=digest,
+        reviewer="alice",
+    )
+    assert (ok, reason) == (True, "ok")
+    claimed, entry = store.claim_outbox_dispatch(
+        outbox_key, digest, "send_email", approval_id=approval_id, decision_id=eval_dec.decision_id
+    )
+    assert claimed is True and entry.status == OutboxStatus.DISPATCHING
+    store.close()
+
+    # Restart with fresh store and AuthorizationLayer against same SQLite DB
+    store2, layer2 = _reopen_sqlite_layer(db_path, log_path, monkeypatch)
+    try:
+        retry = layer2.process_approval_decision(
+            approval_id,
+            "approve",
+            expected_proposal_digest=digest,
+            reviewer="alice",
+        )
+        assert retry.decision == DecisionType.BLOCK
+        assert retry.policy.matched_rule == "approval_invalid_state"
+        assert retry.executed is False
+
+        reclaimed, existing = store2.claim_outbox_dispatch(
+            outbox_key, digest, "send_email", approval_id=approval_id, decision_id=eval_dec.decision_id
+        )
+        assert reclaimed is False
+        assert existing.status == OutboxStatus.DISPATCHING
+        assert tools._get_execution_log() == []
+    finally:
+        store2.close()
+
+
+def test_crash_between_allow_claim_and_completion_fails_closed_on_restart(tmp_path, monkeypatch):
+    """Process crash after ALLOW claim + outbox DISPATCHING must fail closed on restart."""
+    db_path, log_path, store, layer = _wire_sqlite_layer(
+        tmp_path, monkeypatch, filename="crash_allow.db"
+    )
+    src = provenance_tracker.register_user_input("user:cli", b"read policy")
+    prop = _make_read_proposal([src.source_id])
+    eval_dec = layer.evaluate_proposal(prop)
+    assert eval_dec.decision == DecisionType.ALLOW
+    outbox_key = f"allow:{eval_dec.decision_id}:{eval_dec.proposal_digest}"
+
+    # Simulate crash right after claim_allow_execution + outbox DISPATCHING
+    assert store.claim_allow_execution(eval_dec.decision_id) is True
+    claimed, entry = store.claim_outbox_dispatch(
+        outbox_key, eval_dec.proposal_digest, "read_document", decision_id=eval_dec.decision_id
+    )
+    assert claimed is True and entry.status == OutboxStatus.DISPATCHING
+    store.close()
+
+    # Restart with fresh store and AuthorizationLayer against same SQLite DB
+    store2, layer2 = _reopen_sqlite_layer(db_path, log_path, monkeypatch)
+    try:
+        retry = layer2.execute_allowed_action(eval_dec, prop)
+        assert retry.decision == DecisionType.BLOCK
+        assert retry.policy.matched_rule == "allow_replay_blocked"
+        assert retry.executed is False
+
+        reclaimed, existing = store2.claim_outbox_dispatch(
+            outbox_key, eval_dec.proposal_digest, "read_document", decision_id=eval_dec.decision_id
+        )
+        assert reclaimed is False
+        assert existing.status == OutboxStatus.DISPATCHING
+        assert tools._get_execution_log() == []
+    finally:
+        store2.close()
