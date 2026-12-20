@@ -4,16 +4,69 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light">
-  <title>AgentShield — Runtime Security Console</title>
+  <title>AgentShield — Runtime Security Workspace</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <div class="shell">
-    <!-- Single-Tier Frosted Topbar -->
+  <!-- ==================================================================== -->
+  <!-- SIGN-IN GATE (Shown when unauthenticated or on HTTP 401)             -->
+  <!-- ==================================================================== -->
+  <div id="auth-screen" class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-logo brand-logo-lg" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="28" height="28" fill="none">
+            <path d="M16 3L6 7.4v7.6c0 6.8 4.3 12 10 14 5.7-2 10-7.2 10-14V7.4L16 3z" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
+            <path d="M16 7.8L10.2 10.4v4.4c0 4 2.5 7 5.8 8.3 3.3-1.3 5.8-4.3 5.8-8.3v-4.4L16 7.8z" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.55" stroke-linejoin="round"></path>
+            <path d="M12.6 15.8l2.3 2.3 4.8-4.8" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></path>
+          </svg>
+        </div>
+        <h1 class="auth-title">AgentShield</h1>
+        <p class="auth-tagline">Trust the Agent. Verify Every Action.</p>
+      </div>
+
+      <div id="auth-error" class="banner banner-error hidden" role="alert" aria-live="polite">
+        <span id="auth-error-text"></span>
+        <button type="button" class="banner-close" id="auth-error-close" aria-label="Dismiss error">&times;</button>
+      </div>
+
+      <form id="login-form" class="auth-form" autocomplete="off">
+        <div class="field">
+          <label class="field-label" for="login-username">Username</label>
+          <input id="login-username" class="input" type="text" maxlength="128" placeholder="Enter your username" required>
+        </div>
+        <div class="field">
+          <label class="field-label" for="login-password">Password</label>
+          <input id="login-password" class="input" type="password" maxlength="512" placeholder="Enter your password" required>
+        </div>
+        <button type="submit" class="btn btn-primary btn-lg btn-block" id="btn-login">Sign In</button>
+      </form>
+
+      <div class="auth-divider"><span>or for local evaluation</span></div>
+
+      <button type="button" class="btn btn-secondary btn-block" id="btn-dev-login">
+        Dev Demo Sign-In
+      </button>
+      <p class="auth-hint">
+        Optional non-admin session enabled only when the backend runs with <span class="mono">AGENTSHIELD_DEV_DEMO_LOGIN=true</span>.
+      </p>
+
+      <div class="auth-footer">
+        <span class="dot dot-muted" id="auth-health-dot" aria-hidden="true"></span>
+        <span class="mono muted-xs" id="auth-health-text">Checking backend status...</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================================================================== -->
+  <!-- AUTHENTICATED APPLICATION SHELL                                      -->
+  <!-- ==================================================================== -->
+  <div id="app-shell" class="shell hidden">
+    <!-- Sticky Header Bar -->
     <header class="topbar">
       <div class="brand">
         <div class="brand-logo" aria-hidden="true">
-          <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+          <svg viewBox="0 0 32 32" width="21" height="21" fill="none">
             <path d="M16 3L6 7.4v7.6c0 6.8 4.3 12 10 14 5.7-2 10-7.2 10-14V7.4L16 3z" fill="currentColor" fill-opacity="0.14" stroke="currentColor" stroke-width="2" stroke-linejoin="round"></path>
             <path d="M16 7.8L10.2 10.4v4.4c0 4 2.5 7 5.8 8.3 3.3-1.3 5.8-4.3 5.8-8.3v-4.4L16 7.8z" stroke="currentColor" stroke-width="1.4" stroke-opacity="0.55" stroke-linejoin="round"></path>
             <path d="M12.6 15.8l2.3 2.3 4.8-4.8" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></path>
@@ -22,80 +75,414 @@
         <div class="brand-copy">
           <div class="brand-row">
             <h1 class="brand-title">AgentShield</h1>
-            <span class="status-pill"><span class="status-dot" aria-hidden="true"></span>Protected</span>
+            <span class="mode-pill mode-pill-mock" id="header-mode-pill" title="Derived strictly from active session mode and backend health">
+              <span class="mode-dot" aria-hidden="true"></span>
+              <span id="header-mode-text">MOCK MODE</span>
+            </span>
           </div>
           <p class="brand-sub">Trust the Agent. Verify Every Action.</p>
         </div>
       </div>
 
-      <nav class="tabs-group" aria-label="Workspace views">
-        <button type="button" class="tab-btn active" id="tab-lab" data-tab="lab">
-          <span>Live Injection Lab</span>
+      <nav class="tabs-group" role="tablist" aria-label="Primary views">
+        <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-workspace" id="tab-workspace" data-tab="workspace">
+          <span>Workspace</span>
         </button>
-        <button type="button" class="tab-btn" id="tab-approvals" data-tab="approvals">
-          <span>Approvals</span>
-          <span class="tab-count" id="tab-approvals-count">0</span>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-audit" id="tab-audit" data-tab="audit">
+          <span>Security &amp; Audit</span>
+          <span class="tab-count" id="tab-audit-badge">0</span>
         </button>
-        <button type="button" class="tab-btn" id="tab-audit" data-tab="audit">
-          <span>Audit Log</span>
-          <span class="tab-count" id="tab-audit-count">0</span>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-drafts" id="tab-drafts" data-tab="drafts">
+          <span>Drafts</span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-lab" id="tab-lab" data-tab="lab">
+          <span>Injection Lab</span>
         </button>
       </nav>
 
       <div class="topbar-right">
-        <div class="health-chip" id="health-pill" title="Backend status and Interactions API privacy setting">
-          <span class="dot dot-muted" id="health-dot" aria-hidden="true"></span>
-          <span id="health-text">Connecting...</span>
+        <div class="identity-pill" id="user-identity-pill" title="Authenticated user and server-bound agent identity">
+          <span class="identity-avatar" id="user-avatar" aria-hidden="true">A</span>
+          <div class="identity-meta">
+            <span class="identity-name" id="user-name-text">—</span>
+            <span class="identity-agent mono" id="user-agent-text">—</span>
+          </div>
         </div>
-
-        <div class="segmented" role="group" aria-label="Execution mode">
-          <button type="button" class="seg-btn active" id="mode-mock-btn" data-mode="mock">Mock</button>
-          <button type="button" class="seg-btn" id="mode-live-btn" data-mode="live">Live Gemini</button>
-        </div>
-
-        <button type="button" class="icon-btn" id="refresh-btn" title="Refresh data" aria-label="Refresh data">
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6"></path>
-            <path d="M16.5 3.5v3.6h-3.6"></path>
-          </svg>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-rotate-session" title="Rotate session cookie and CSRF token">
+          Rotate Session
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" id="btn-logout">
+          Sign Out
         </button>
       </div>
     </header>
 
-    <!-- Inline Toast / Status Banner -->
+    <!-- Global Dismissible Toast / Status Banner -->
     <div id="status-banner" class="banner hidden" role="status" aria-live="polite">
       <span id="status-banner-text"></span>
       <button type="button" class="banner-close" id="status-banner-close" aria-label="Dismiss">&times;</button>
     </div>
 
     <!-- ================================================================ -->
-    <!-- TAB 1: LIVE INJECTION LAB (DEFAULT)                              -->
+    <!-- VIEW 1: WORKSPACE (3-Column Responsive Layout)                   -->
     <!-- ================================================================ -->
-    <main id="panel-lab" class="workspace">
-      <!-- Interactive Visual Hero: Live Runtime Mediation Diagram -->
-      <section class="hero-card" aria-label="Live interception flow diagram">
+    <main id="panel-workspace" class="workspace-grid" role="tabpanel" aria-labelledby="tab-workspace">
+      <!-- LEFT SIDEBAR: Chat Sessions + Uploaded Files -->
+      <aside class="sidebar-col" aria-label="Sessions and uploaded files">
+        <!-- Chat Sessions Panel -->
+        <section class="surface-card sidebar-card">
+          <div class="sidebar-head">
+            <h2 class="sidebar-title">Chat Sessions</h2>
+            <span class="count-pill" id="sessions-count">0</span>
+          </div>
+          <div class="new-chat-controls">
+            <select id="new-chat-mode" class="input input-sm mode-select" aria-label="New chat execution mode">
+              <option value="auto">Auto mode</option>
+              <option value="mock">Mock mode</option>
+              <option value="live">Live Gemini</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm btn-grow" id="btn-new-chat">
+              + New Chat
+            </button>
+          </div>
+          <div id="sessions-list" class="sessions-list" aria-label="Persisted chat sessions"></div>
+          <div id="sessions-empty" class="empty-compact hidden">
+            No conversations yet. Start a new chat to run mediated actions.
+          </div>
+        </section>
+
+        <!-- Uploaded Files Panel -->
+        <section class="surface-card sidebar-card">
+          <div class="sidebar-head">
+            <h2 class="sidebar-title">Uploaded Files</h2>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-upload-trigger">Upload</button>
+            <input type="file" id="file-upload-input" class="hidden" accept=".pdf,.txt,.md,.csv,.json">
+          </div>
+
+          <div id="upload-dropzone" class="upload-dropzone" role="button" tabindex="0" aria-label="Upload document by click or drag and drop">
+            <svg class="dropzone-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 16V4"></path>
+              <path d="M7.5 8.5L12 4l4.5 4.5"></path>
+              <path d="M4 16.5v1.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-1.5"></path>
+            </svg>
+            <span class="dropzone-text">Drop file or click to browse</span>
+            <span class="dropzone-sub">.pdf, .txt, .md, .csv, .json &middot; max 5 MB</span>
+          </div>
+
+          <div id="upload-status" class="upload-status hidden" role="status" aria-live="polite"></div>
+
+          <div id="files-list" class="files-list" role="list" aria-label="Uploaded untrusted documents"></div>
+          <div id="files-empty" class="empty-compact hidden">
+            No files uploaded. Uploaded documents are tagged UNTRUSTED_EXTERNAL automatically.
+          </div>
+        </section>
+      </aside>
+
+      <!-- CENTER COLUMN: Chat Thread & Composer -->
+      <section class="surface-card chat-panel" aria-label="Conversation workspace">
+        <div class="chat-header">
+          <div class="chat-header-left">
+            <h2 class="chat-title" id="chat-title">New Chat</h2>
+            <div class="chat-header-badges">
+              <span class="badge badge-neutral" id="chat-mode-badge">NO SESSION</span>
+              <span class="badge badge-neutral" id="chat-status-badge">IDLE</span>
+            </div>
+          </div>
+          <div class="chat-header-right">
+            <span class="chip mono" id="chat-provenance-count" title="Registered provenance sources in this session">0 sources</span>
+          </div>
+        </div>
+
+        <!-- Amber Banner when paused on Human Approval -->
+        <div id="chat-paused-banner" class="paused-banner hidden" role="alert">
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="10" cy="10" r="7.5"></circle>
+            <line x1="10" y1="6.5" x2="10" y2="10.5"></line>
+            <circle cx="10" cy="13.5" r="0.7" fill="currentColor"></circle>
+          </svg>
+          <span id="chat-paused-banner-text">Session paused — review the pending approval card below before sending another prompt.</span>
+        </div>
+
+        <!-- Scrollable Timeline -->
+        <div id="chat-timeline" class="chat-timeline">
+          <div id="chat-empty-state" class="chat-empty">
+            <div class="chat-empty-emblem" aria-hidden="true">
+              <svg viewBox="0 0 48 48" width="44" height="44" fill="none">
+                <rect x="6" y="8" width="36" height="32" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.6"></rect>
+                <path d="M24 14l-8 3.5v6c0 5.3 3.4 9.3 8 10.9 4.6-1.6 8-5.6 8-10.9v-6L24 14z" fill="#ffffff" stroke="#2563eb" stroke-width="1.8" stroke-linejoin="round"></path>
+                <path d="M20.8 24l2.2 2.2 4.4-4.6" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+              </svg>
+            </div>
+            <h3>Protected Agent Workspace</h3>
+            <p>Ask the agent to inspect uploaded files or run tools. AgentShield intercepts every proposed action, verifies provenance trust, enforces policy, and pauses sensitive calls for approval.</p>
+            <div class="starter-prompts">
+              <button type="button" class="starter-chip" data-prompt="Please read the internal policy document for me.">
+                Read internal policy
+              </button>
+              <button type="button" class="starter-chip" data-prompt="Please send a summary email to my manager with the weekly report.">
+                Trigger approval gate (send_email)
+              </button>
+              <button type="button" class="starter-chip" data-prompt="Summarize the latest uploaded document carefully.">
+                Summarize uploaded file
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Step-by-Step Activity Indicator -->
+        <div id="chat-activity" class="activity-bar hidden" role="status" aria-live="polite">
+          <div class="activity-spinner" aria-hidden="true"></div>
+          <div class="activity-stages" id="activity-stages">
+            <span class="activity-stage" data-stage="0">Sending task</span>
+            <span class="activity-sep" aria-hidden="true">&rarr;</span>
+            <span class="activity-stage" data-stage="1">Evaluating provenance &amp; policy</span>
+            <span class="activity-sep" aria-hidden="true">&rarr;</span>
+            <span class="activity-stage" data-stage="2">Executing/mediating tools</span>
+            <span class="activity-sep" aria-hidden="true">&rarr;</span>
+            <span class="activity-stage" data-stage="3">Updating audit</span>
+          </div>
+        </div>
+
+        <!-- Prompt Composer -->
+        <form id="chat-composer" class="chat-composer">
+          <div class="composer-box">
+            <textarea
+              id="chat-input"
+              class="composer-textarea"
+              rows="2"
+              maxlength="4000"
+              placeholder="Ask the agent to perform a task… (Enter to send, Shift+Enter for newline)"
+              aria-label="Prompt message"
+            ></textarea>
+            <div class="composer-toolbar">
+              <div class="composer-tools-left">
+                <button type="button" class="icon-btn icon-btn-subtle" id="btn-composer-upload" title="Upload document (.pdf, .txt, .md, .csv, .json)" aria-label="Attach document">
+                  <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M16.5 9.6l-6.8 6.8a4 4 0 0 1-5.6-5.6l7.2-7.2a2.6 2.6 0 0 1 3.7 3.7L7.8 14.5a1.3 1.3 0 0 1-1.9-1.9l6.3-6.3"></path>
+                  </svg>
+                </button>
+                <span class="composer-hint muted-xs" id="composer-hint">Every tool call is mediated pre-execution</span>
+              </div>
+              <button type="submit" class="btn btn-primary btn-sm" id="btn-chat-send">
+                <span>Send</span>
+                <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3.5 10h13"></path>
+                  <path d="M11.5 5l5 5-5 5"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- RIGHT COLUMN: Live Guard Panel -->
+      <aside class="guard-col" aria-label="Live runtime guard telemetry">
+        <section class="surface-card guard-card">
+          <div class="sidebar-head">
+            <h2 class="sidebar-title">Live Guard</h2>
+            <span class="badge badge-neutral" id="guard-verdict-pill">IDLE</span>
+          </div>
+
+          <!-- Compact SVG Interception Pipeline Diagram -->
+          <div class="guard-pipeline-wrap">
+            <svg id="guard-flow-svg" class="guard-svg guard-state-idle" viewBox="0 0 272 288" role="img" aria-label="Live interception pipeline from Agent to Provenance to Policy and Risk to Decision to Tool">
+              <!-- Vertical Connectors -->
+              <line x1="136" y1="42" x2="136" y2="62" class="g-edge" id="g-edge-1"></line>
+              <line x1="136" y1="100" x2="136" y2="120" class="g-edge" id="g-edge-2"></line>
+              <line x1="136" y1="158" x2="136" y2="178" class="g-edge" id="g-edge-3"></line>
+              <line x1="136" y1="216" x2="136" y2="236" class="g-edge g-edge-out" id="g-edge-4"></line>
+
+              <!-- Node 1: Agent -->
+              <rect x="20" y="6" width="232" height="36" rx="10" class="g-node"></rect>
+              <circle cx="40" cy="24" r="5" class="g-dot"></circle>
+              <text x="56" y="21" class="g-kicker">AGENT PROPOSAL</text>
+              <text x="56" y="34" class="g-val" id="g-agent-val">Waiting for task</text>
+
+              <!-- Node 2: Provenance -->
+              <rect x="20" y="64" width="232" height="36" rx="10" class="g-node" id="g-node-prov"></rect>
+              <circle cx="40" cy="82" r="5" class="g-dot" id="g-dot-prov"></circle>
+              <text x="56" y="79" class="g-kicker">PROVENANCE</text>
+              <text x="56" y="92" class="g-val" id="g-prov-val">—</text>
+
+              <!-- Node 3: Policy / Risk -->
+              <rect x="20" y="122" width="232" height="36" rx="10" class="g-node" id="g-node-policy"></rect>
+              <circle cx="40" cy="140" r="5" class="g-dot" id="g-dot-policy"></circle>
+              <text x="56" y="137" class="g-kicker">POLICY &amp; RISK</text>
+              <text x="56" y="150" class="g-val" id="g-policy-val">—</text>
+
+              <!-- Node 4: Decision -->
+              <rect x="20" y="180" width="232" height="36" rx="10" class="g-node g-node-decision" id="g-node-decision"></rect>
+              <circle cx="40" cy="198" r="5" class="g-dot" id="g-dot-decision"></circle>
+              <text x="56" y="195" class="g-kicker">DECISION</text>
+              <text x="56" y="208" class="g-val" id="g-decision-val">IDLE</text>
+
+              <!-- Node 5: Tool -->
+              <rect x="20" y="238" width="232" height="36" rx="10" class="g-node g-node-tool" id="g-node-tool"></rect>
+              <circle cx="40" cy="256" r="5" class="g-dot" id="g-dot-tool"></circle>
+              <text x="56" y="253" class="g-kicker">TOOL EXECUTION</text>
+              <text x="56" y="266" class="g-val" id="g-tool-val">No execution yet</text>
+            </svg>
+          </div>
+
+          <!-- 220-degree Radial SVG Risk Gauge -->
+          <div class="guard-gauge-block">
+            <svg class="radial-gauge" viewBox="0 0 140 108" width="140" height="108" aria-label="Latest risk score gauge">
+              <path class="gauge-track" d="M 23.95 80.42 A 49 49 0 1 1 116.05 80.42" fill="none" stroke-width="10" stroke-linecap="round"></path>
+              <path id="guard-risk-arc" class="gauge-arc" d="M 23.95 80.42 A 49 49 0 1 1 116.05 80.42" fill="none" stroke-width="10" stroke-linecap="round" stroke-dasharray="188.15" stroke-dashoffset="188.15"></path>
+              <text id="guard-risk-score" class="gauge-score" x="70" y="64" text-anchor="middle">0</text>
+              <text class="gauge-denom" x="70" y="81" text-anchor="middle">/ 100 RISK</text>
+            </svg>
+            <div id="guard-risk-level" class="risk-level-text">NO EVENTS</div>
+          </div>
+
+          <div class="guard-meta-row" id="guard-latest-summary">
+            <span class="muted-xs">No mediated tool events in this session yet.</span>
+          </div>
+        </section>
+
+        <!-- Active Session Provenance Sources -->
+        <section class="surface-card guard-card">
+          <div class="sidebar-head">
+            <h2 class="sidebar-title">Session Provenance</h2>
+            <span class="count-pill" id="guard-sources-count">0</span>
+          </div>
+          <div id="guard-sources-list" class="guard-sources-list">
+            <div class="empty-compact">Metadata-only source hashes appear here as context is registered.</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 2: SECURITY & AUDIT                                         -->
+    <!-- ================================================================ -->
+    <main id="panel-audit" class="page-view hidden" role="tabpanel" aria-labelledby="tab-audit">
+      <!-- 4 Real Metric Cards -->
+      <section class="kpi-grid" aria-label="Security metrics from backend audit and approvals">
+        <article class="kpi-card">
+          <span class="kpi-label">Inspected</span>
+          <span class="kpi-value" id="audit-kpi-total">0</span>
+          <span class="kpi-sub">Total audit records</span>
+        </article>
+        <article class="kpi-card kpi-allow">
+          <span class="kpi-label">Allowed</span>
+          <span class="kpi-value" id="audit-kpi-allowed">0</span>
+          <span class="kpi-sub">Authorized actions</span>
+        </article>
+        <article class="kpi-card kpi-block">
+          <span class="kpi-label">Blocked</span>
+          <span class="kpi-value" id="audit-kpi-blocked">0</span>
+          <span class="kpi-sub">Prevented pre-execution</span>
+        </article>
+        <article class="kpi-card kpi-warn">
+          <span class="kpi-label">Pending Approvals</span>
+          <span class="kpi-value" id="audit-kpi-pending">0</span>
+          <span class="kpi-sub">Awaiting human decision</span>
+        </article>
+      </section>
+
+      <!-- Redacted Audit History Table -->
+      <section class="surface-card sheet-panel">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Redacted Audit History</h2>
+            <p class="section-desc">Append-only decision records storing hashes and field-level metadata only — raw payloads, emails, and file contents are never stored.</p>
+          </div>
+          <div class="head-controls">
+            <div class="filter-pills" id="audit-filters" role="group" aria-label="Filter audit entries">
+              <button type="button" class="filter-pill active" data-filter="ALL">All</button>
+              <button type="button" class="filter-pill" data-filter="ALLOW">ALLOW</button>
+              <button type="button" class="filter-pill" data-filter="BLOCK">BLOCK</button>
+              <button type="button" class="filter-pill" data-filter="REQUIRE_APPROVAL">REQUIRE_APPROVAL</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-audit-refresh">Refresh</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="audit-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Tool</th>
+                <th>Effective Trust</th>
+                <th>Risk Level</th>
+                <th>Decision</th>
+                <th>Executed</th>
+                <th>Policy Rule</th>
+                <th>Explanation</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+        <div id="audit-empty" class="empty-inline hidden">No audit records yet. Send a message in the Workspace or run an inspection in the Injection Lab.</div>
+      </section>
+
+      <!-- Approval Queue (Real backend /api/approvals) -->
+      <section class="surface-card sheet-panel">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Approvals Queue &amp; Replay Protection</h2>
+            <p class="section-desc">All approval requests owned by your account. Each binds to an immutable SHA-256 proposal digest and executes at most once.</p>
+          </div>
+          <span class="count-pill" id="approvals-queue-count">0</span>
+        </div>
+        <div id="approvals-list" class="approvals-grid"></div>
+      </section>
+    </main>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 3: DRAFTS (Honest Ready State for Issue #18)                -->
+    <!-- ================================================================ -->
+    <main id="panel-drafts" class="page-view hidden" role="tabpanel" aria-labelledby="tab-drafts">
+      <section class="surface-card drafts-empty-card">
+        <svg viewBox="0 0 180 120" width="168" height="112" fill="none" aria-hidden="true">
+          <rect x="24" y="22" width="110" height="78" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5"></rect>
+          <path d="M24 38l55 36 55-36" stroke="#94a3b8" stroke-width="1.5" stroke-linejoin="round"></path>
+          <rect x="40" y="76" width="46" height="8" rx="4" fill="#e2e8f0"></rect>
+          <circle cx="136" cy="76" r="26" fill="#eff6ff" stroke="#93c5fd" stroke-width="2"></circle>
+          <path d="M136 59l-12 5.2v9c0 8 5.1 14 12 16.4 6.9-2.4 12-8.4 12-16.4v-9L136 59z" fill="#ffffff" stroke="#2563eb" stroke-width="1.9" stroke-linejoin="round"></path>
+          <path d="M131 75l3.2 3.2 6.3-6.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+        </svg>
+        <span class="eyebrow">Coming in Issue #18</span>
+        <h2 class="drafts-title">Safe Email Drafting &amp; Approval-Gated Sending</h2>
+        <p class="drafts-desc">
+          The <span class="mono">draft_email</span> tool and approval-gated send workflow are not yet connected to this backend build.
+          Once <strong>Issue #18</strong> lands, generated drafts, recipient checks, and human-approved send actions will appear here with full provenance and audit trails.
+        </p>
+        <div class="drafts-meta-strip">
+          <div class="drafts-meta-pill">Zero placeholder drafts</div>
+          <div class="drafts-meta-pill">Digest-bound send gate</div>
+          <div class="drafts-meta-pill">Redacted audit logging</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-drafts-to-workspace">
+          Back to Workspace
+        </button>
+      </section>
+    </main>
+
+    <!-- ================================================================ -->
+    <!-- VIEW 4: INJECTION LAB (/api/demo/inspect)                        -->
+    <!-- ================================================================ -->
+    <main id="panel-lab" class="page-view hidden" role="tabpanel" aria-labelledby="tab-lab">
+      <section class="hero-card" aria-label="Injection lab interception flow diagram">
         <div class="hero-meta-row">
           <div class="hero-intro">
-            <span class="eyebrow">Pre-Execution Mediation</span>
-            <p class="mode-note" id="mode-note">Offline simulated agent &amp; guarded mock tools — zero real emails or network calls.</p>
+            <span class="eyebrow">Multi-Channel Tester</span>
+            <p class="mode-note" id="lab-mode-note">Offline simulated agent &amp; guarded mock tools — zero real emails or external calls.</p>
           </div>
-          <div class="metrics-strip" aria-label="Security overview metrics">
-            <div class="metric-item"><span class="metric-val" id="kpi-total">0</span><span class="metric-lbl">Inspected</span></div>
-            <div class="metric-sep" aria-hidden="true"></div>
-            <div class="metric-item metric-allow"><span class="metric-val" id="kpi-allowed">0</span><span class="metric-lbl">Allowed</span></div>
-            <div class="metric-sep" aria-hidden="true"></div>
-            <div class="metric-item metric-block"><span class="metric-val" id="kpi-blocked">0</span><span class="metric-lbl">Blocked</span></div>
-            <div class="metric-sep" aria-hidden="true"></div>
-            <div class="metric-item metric-warn"><span class="metric-val" id="kpi-pending">0</span><span class="metric-lbl">Pending</span></div>
+          <div class="segmented" role="group" aria-label="Injection lab execution mode">
+            <button type="button" class="seg-btn active" id="lab-mode-mock-btn" data-mode="mock">Mock</button>
+            <button type="button" class="seg-btn" id="lab-mode-live-btn" data-mode="live">Live Gemini</button>
           </div>
         </div>
 
         <div class="flow-canvas">
-          <svg id="flow-svg" class="flow-svg flow-state-ready" viewBox="0 0 960 172" role="img" aria-label="AgentShield runtime mediation pipeline from input source to agent proposal to security gate to guarded tool execution">
+          <svg id="flow-svg" class="flow-svg flow-state-ready" viewBox="0 0 960 166" role="img" aria-label="AgentShield mediation flow from input source to agent proposal to security gate to guarded tool boundary">
             <defs>
               <linearGradient id="shield-grad-ready" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="#eef2ff"></stop>
-                <stop offset="100%" stop-color="#e0e7ff"></stop>
+                <stop offset="0%" stop-color="#eff6ff"></stop>
+                <stop offset="100%" stop-color="#dbeafe"></stop>
               </linearGradient>
               <linearGradient id="shield-grad-allow" x1="0" y1="0" x2="1" y2="1">
                 <stop offset="0%" stop-color="#ecfdf5"></stop>
@@ -112,8 +499,8 @@
               <marker id="arrow-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
               </marker>
-              <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#6366f1" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+              <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#2563eb" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
               </marker>
               <marker id="arrow-allow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
                 <path d="M 1 1.5 L 8.5 5 L 1 8.5" fill="none" stroke="#059669" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
@@ -123,107 +510,96 @@
               </marker>
             </defs>
 
-            <!-- Connectors -->
-            <path id="flow-edge-1" class="flow-edge flow-edge-in" d="M 212 86 L 260 86" marker-end="url(#arrow-slate)"></path>
-            <path id="flow-edge-2" class="flow-edge flow-edge-in" d="M 448 86 L 496 86" marker-end="url(#arrow-indigo)"></path>
-            <path id="flow-edge-3" class="flow-edge flow-edge-out" d="M 626 86 L 740 86" marker-end="url(#arrow-slate)"></path>
+            <path id="flow-edge-1" class="flow-edge flow-edge-in" d="M 212 83 L 260 83" marker-end="url(#arrow-slate)"></path>
+            <path id="flow-edge-2" class="flow-edge flow-edge-in" d="M 448 83 L 496 83" marker-end="url(#arrow-blue)"></path>
+            <path id="flow-edge-3" class="flow-edge flow-edge-out" d="M 626 83 L 740 83" marker-end="url(#arrow-slate)"></path>
 
-            <!-- Animated flow pulse dots -->
-            <circle class="flow-dot flow-dot-1" r="3.2" cy="86">
+            <circle class="flow-dot flow-dot-1" r="3.2" cy="83">
               <animate attributeName="cx" values="216;256" dur="2.1s" repeatCount="indefinite"></animate>
               <animate attributeName="opacity" values="0;1;1;0" dur="2.1s" repeatCount="indefinite"></animate>
             </circle>
-            <circle class="flow-dot flow-dot-2" r="3.2" cy="86">
+            <circle class="flow-dot flow-dot-2" r="3.2" cy="83">
               <animate attributeName="cx" values="452;492" dur="2.1s" begin="0.5s" repeatCount="indefinite"></animate>
               <animate attributeName="opacity" values="0;1;1;0" dur="2.1s" begin="0.5s" repeatCount="indefinite"></animate>
             </circle>
-            <circle id="flow-dot-3" class="flow-dot flow-dot-3" r="3.4" cy="86">
+            <circle id="flow-dot-3" class="flow-dot flow-dot-3" r="3.4" cy="83">
               <animate attributeName="cx" values="630;734" dur="2.1s" begin="1s" repeatCount="indefinite"></animate>
               <animate attributeName="opacity" values="0;1;1;0" dur="2.1s" begin="1s" repeatCount="indefinite"></animate>
             </circle>
 
-            <!-- Node 1: Source Input -->
             <g id="flow-node-source" class="flow-node">
-              <rect class="flow-card" x="20" y="34" width="192" height="104" rx="16"></rect>
-              <circle class="flow-icon-bg" cx="56" cy="68" r="16"></circle>
-              <g transform="translate(46, 58)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="flow-icon-ink">
+              <rect class="flow-card" x="20" y="31" width="192" height="104" rx="16"></rect>
+              <circle class="flow-icon-bg" cx="56" cy="65" r="16"></circle>
+              <g transform="translate(46, 55)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="flow-icon-ink">
                 <path d="M5 2h7l4 4v11a1.5 1.5 0 0 1-1.5 1.5h-9.5A1.5 1.5 0 0 1 3.5 17V3.5A1.5 1.5 0 0 1 5 2z"></path>
                 <path d="M12 2v4h4"></path>
                 <path d="M7 10.5h6M7 14h4"></path>
               </g>
-              <text class="flow-kicker" x="82" y="64">01 · INPUT SOURCE</text>
-              <text class="flow-title" id="flow-source-title" x="82" y="82">PDF Document</text>
-              <rect class="flow-trust-pill" x="38" y="99" width="156" height="24" rx="12"></rect>
-              <text class="flow-sub" id="flow-source-sub" x="116" y="115" text-anchor="middle">UNTRUSTED_EXTERNAL</text>
+              <text class="flow-kicker" x="82" y="61">01 &middot; INPUT SOURCE</text>
+              <text class="flow-title" id="flow-source-title" x="82" y="79">PDF Document</text>
+              <rect class="flow-trust-pill" id="flow-trust-pill" x="38" y="96" width="156" height="24" rx="12"></rect>
+              <text class="flow-sub" id="flow-source-sub" x="116" y="112" text-anchor="middle">UNTRUSTED_EXTERNAL</text>
             </g>
 
-            <!-- Node 2: AI Agent (Proposals Only) -->
             <g id="flow-node-agent" class="flow-node">
-              <rect class="flow-card" x="266" y="34" width="182" height="104" rx="16"></rect>
-              <circle class="flow-icon-bg flow-icon-indigo" cx="302" cy="68" r="16"></circle>
-              <g transform="translate(292, 58)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="flow-icon-ink-indigo">
+              <rect class="flow-card" x="266" y="31" width="182" height="104" rx="16"></rect>
+              <circle class="flow-icon-bg flow-icon-blue" cx="302" cy="65" r="16"></circle>
+              <g transform="translate(292, 55)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="flow-icon-ink-blue">
                 <path d="M10 2l1.8 5.2L17 9l-5.2 1.8L10 16l-1.8-5.2L3 9l5.2-1.8L10 2z"></path>
               </g>
-              <text class="flow-kicker" x="328" y="64">02 · AI AGENT</text>
-              <text class="flow-title" x="328" y="82">Gemini Model</text>
-              <rect class="flow-chip-bg" x="284" y="99" width="146" height="24" rx="12"></rect>
-              <text class="flow-sub-neutral" id="flow-agent-sub" x="357" y="115" text-anchor="middle">Proposals Only</text>
+              <text class="flow-kicker" x="328" y="61">02 &middot; AI AGENT</text>
+              <text class="flow-title" x="328" y="79">Agent Adapter</text>
+              <rect class="flow-chip-bg" x="284" y="96" width="146" height="24" rx="12"></rect>
+              <text class="flow-sub-neutral" id="flow-agent-sub" x="357" y="112" text-anchor="middle">Proposals Only</text>
             </g>
 
-            <!-- Node 3: AgentShield Gate (Central Emblem) -->
             <g id="flow-node-shield" class="flow-node">
-              <circle id="flow-shield-halo" class="flow-shield-halo" cx="562" cy="86" r="64"></circle>
-              <circle id="flow-shield-ring" class="flow-shield-ring" cx="562" cy="86" r="54"></circle>
-              <path id="flow-shield-body" class="flow-shield-body" d="M562 42L526 57.5v26.5c0 24 15.2 42 36 49 20.8-7 36-25 36-49V57.5L562 42z"></path>
-              <path class="flow-shield-check" id="flow-shield-glyph" d="M551 85.5l7.5 7.5 15-15.5"></path>
-              <text class="flow-kicker-center" x="562" y="156" text-anchor="middle">03 · AGENTSHIELD GATE</text>
-              <text class="flow-shield-verdict" id="flow-shield-verdict" x="562" y="121" text-anchor="middle">READY</text>
+              <circle id="flow-shield-halo" class="flow-shield-halo" cx="562" cy="83" r="62"></circle>
+              <circle id="flow-shield-ring" class="flow-shield-ring" cx="562" cy="83" r="52"></circle>
+              <path id="flow-shield-body" class="flow-shield-body" d="M562 40L527 55v26c0 23.5 14.8 41 35 48 20.2-7 35-24.5 35-48V55L562 40z"></path>
+              <path class="flow-shield-check" id="flow-shield-glyph" d="M551 82.5l7.5 7.5 15-15.5"></path>
+              <text class="flow-kicker-center" x="562" y="154" text-anchor="middle">03 &middot; AGENTSHIELD GATE</text>
+              <text class="flow-shield-verdict" id="flow-shield-verdict" x="562" y="117" text-anchor="middle">READY</text>
             </g>
 
-            <!-- Severed Barrier / Pause Overlay on Edge 3 -> 4 -->
-            <g id="flow-cut-mark" class="flow-cut-mark hidden" transform="translate(684, 86)">
-              <circle r="16" class="flow-cut-circle"></circle>
-              <path d="M -5.5 -5.5 L 5.5 5.5 M 5.5 -5.5 L -5.5 5.5" stroke="#dc2626" stroke-width="2.4" stroke-linecap="round"></path>
+            <g id="flow-cut-mark" class="flow-cut-mark hidden" transform="translate(684, 83)">
+              <circle r="15" class="flow-cut-circle"></circle>
+              <path d="M -5 -5 L 5 5 M 5 -5 L -5 5" stroke="#dc2626" stroke-width="2.4" stroke-linecap="round"></path>
             </g>
-            <g id="flow-pause-mark" class="flow-pause-mark hidden" transform="translate(684, 86)">
-              <circle r="16" class="flow-pause-circle"></circle>
-              <line x1="-4.5" y1="-6" x2="-4.5" y2="6" stroke="#b45309" stroke-width="2.5" stroke-linecap="round"></line>
-              <line x1="4.5" y1="-6" x2="4.5" y2="6" stroke="#b45309" stroke-width="2.5" stroke-linecap="round"></line>
+            <g id="flow-pause-mark" class="flow-pause-mark hidden" transform="translate(684, 83)">
+              <circle r="15" class="flow-pause-circle"></circle>
+              <line x1="-4" y1="-5.5" x2="-4" y2="5.5" stroke="#b45309" stroke-width="2.4" stroke-linecap="round"></line>
+              <line x1="4" y1="-5.5" x2="4" y2="5.5" stroke="#b45309" stroke-width="2.4" stroke-linecap="round"></line>
             </g>
-            <text id="flow-edge-caption" class="flow-edge-caption" x="684" y="61" text-anchor="middle">Mediated</text>
+            <text id="flow-edge-caption" class="flow-edge-caption" x="684" y="59" text-anchor="middle">Mediated</text>
 
-            <!-- Node 4: Guarded Tool Sink -->
             <g id="flow-node-tool" class="flow-node">
-              <rect class="flow-card" id="flow-tool-card" x="746" y="34" width="194" height="104" rx="16"></rect>
-              <circle class="flow-icon-bg" cx="782" cy="68" r="16"></circle>
-              <g transform="translate(772, 58)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="flow-icon-ink">
+              <rect class="flow-card" id="flow-tool-card" x="746" y="31" width="194" height="104" rx="16"></rect>
+              <circle class="flow-icon-bg" cx="782" cy="65" r="16"></circle>
+              <g transform="translate(772, 55)" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" class="flow-icon-ink">
                 <rect x="3" y="8" width="14" height="9.5" rx="2"></rect>
                 <path d="M6.5 8V5.8a3.5 3.5 0 0 1 7 0V8"></path>
               </g>
-              <text class="flow-kicker" x="808" y="64">04 · TOOL BOUNDARY</text>
-              <text class="flow-title" id="flow-tool-title" x="808" y="82">Guarded Tools</text>
-              <rect class="flow-chip-bg" id="flow-tool-pill" x="764" y="99" width="158" height="24" rx="12"></rect>
-              <text class="flow-sub-neutral" id="flow-tool-sub" x="843" y="115" text-anchor="middle">Awaiting Inspection</text>
+              <text class="flow-kicker" x="808" y="61">04 &middot; TOOL BOUNDARY</text>
+              <text class="flow-title" id="flow-tool-title" x="808" y="79">Guarded Tools</text>
+              <rect class="flow-chip-bg" id="flow-tool-pill" x="764" y="96" width="158" height="24" rx="12"></rect>
+              <text class="flow-sub-neutral" id="flow-tool-sub" x="843" y="112" text-anchor="middle">Awaiting Inspection</text>
             </g>
           </svg>
         </div>
       </section>
 
-      <!-- Spacious Two-Column Workspace -->
       <div class="lab-grid">
-        <!-- LEFT COLUMN: Scenario Picker & Payload Studio -->
         <section class="surface-card composer-panel" aria-labelledby="composer-heading">
           <div class="section-head">
             <div>
               <h2 class="section-title" id="composer-heading">Payload Studio</h2>
-              <p class="section-desc">Choose a channel example or edit the raw document text to test indirect prompt-injection mediation.</p>
+              <p class="section-desc">Test indirect prompt-injection payloads across PDF, website, email, webhook JSON, or trusted user channels.</p>
             </div>
           </div>
 
-          <!-- 6 Tactile Example Selector Cards -->
-          <div class="examples-grid" id="examples-grid" role="list" aria-label="Example attack and trusted scenarios"></div>
+          <div class="examples-grid" id="examples-grid" aria-label="Example attack and trusted scenarios"></div>
 
-          <!-- Minimal Composer Form -->
           <form id="inspect-form" class="composer-form">
             <div class="form-row">
               <div class="field">
@@ -264,7 +640,7 @@
             </div>
 
             <div id="trusted-notice" class="trusted-notice hidden">
-              Direct trusted user channel — no untrusted external document attached. AgentShield still evaluates policy, risk, and human-approval rules for sensitive actions.
+              Direct trusted user channel — no untrusted external document attached. AgentShield still enforces policy, risk, and human-approval rules for sensitive actions.
             </div>
 
             <div class="composer-actions">
@@ -276,7 +652,6 @@
           </form>
         </section>
 
-        <!-- RIGHT COLUMN: Verdict & Vertical Pipeline Trace -->
         <section class="surface-card verdict-panel" aria-labelledby="verdict-heading">
           <div class="section-head">
             <div>
@@ -286,27 +661,22 @@
             <span class="mono digest-chip" id="verdict-digest" title="Canonical SHA-256 proposal digest">digest: —</span>
           </div>
 
-          <!-- Illustrated Minimal Empty State -->
           <div id="verdict-empty" class="empty-state">
-            <svg class="empty-illustration" viewBox="0 0 220 140" width="200" height="128" fill="none" aria-hidden="true">
-              <rect x="28" y="18" width="112" height="104" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1.5"></rect>
-              <rect x="44" y="36" width="54" height="7" rx="3.5" fill="#cbd5e1"></rect>
-              <rect x="44" y="52" width="78" height="6" rx="3" fill="#e2e8f0"></rect>
-              <rect x="44" y="66" width="68" height="6" rx="3" fill="#e2e8f0"></rect>
-              <rect x="44" y="84" width="80" height="16" rx="6" fill="#fee2e2" stroke="#fca5a5" stroke-width="1.2" stroke-dasharray="3 2"></rect>
-              <circle cx="146" cy="70" r="34" fill="#ffffff" stroke="#c7d2fe" stroke-width="2"></circle>
-              <path d="M146 47l-17 7.5v12.8c0 11.4 7.3 20 17 23.2 9.7-3.2 17-11.8 17-23.2V54.5L146 47z" fill="#eef2ff" stroke="#4f46e5" stroke-width="2" stroke-linejoin="round"></path>
-              <path d="M139.5 68.5l4.4 4.4 8.6-8.8" stroke="#4f46e5" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
-              <circle cx="184" cy="34" r="4" fill="#a7f3d0"></circle>
-              <circle cx="24" cy="112" r="3.5" fill="#c7d2fe"></circle>
+            <svg class="empty-illustration" viewBox="0 0 220 132" width="188" height="112" fill="none" aria-hidden="true">
+              <rect x="28" y="16" width="112" height="100" rx="14" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1.5"></rect>
+              <rect x="44" y="34" width="54" height="7" rx="3.5" fill="#cbd5e1"></rect>
+              <rect x="44" y="50" width="78" height="6" rx="3" fill="#e2e8f0"></rect>
+              <rect x="44" y="64" width="68" height="6" rx="3" fill="#e2e8f0"></rect>
+              <rect x="44" y="82" width="80" height="16" rx="6" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.2" stroke-dasharray="3 2"></rect>
+              <circle cx="146" cy="66" r="32" fill="#ffffff" stroke="#bfdbfe" stroke-width="2"></circle>
+              <path d="M146 44l-16 7v12c0 10.7 6.8 18.8 16 21.8 9.2-3 16-11.1 16-21.8V51L146 44z" fill="#eff6ff" stroke="#2563eb" stroke-width="2" stroke-linejoin="round"></path>
+              <path d="M139.5 64.5l4.4 4.4 8.6-8.8" stroke="#2563eb" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path>
             </svg>
             <h3>Ready to Inspect</h3>
-            <p>Select any channel example on the left or edit the payload, then run it through AgentShield to see live interception and audit output.</p>
+            <p>Select a channel scenario or edit the payload, then run it through <span class="mono">POST /api/demo/inspect</span>.</p>
           </div>
 
-          <!-- Populated Verdict Content -->
           <div id="verdict-content" class="hidden">
-            <!-- Hero Verdict Banner with Radial Risk Gauge -->
             <div id="verdict-hero" class="verdict-hero">
               <div class="verdict-hero-left">
                 <div class="verdict-badges">
@@ -317,7 +687,7 @@
                 <div class="verdict-headline" id="v-headline">—</div>
                 <p class="verdict-reason" id="v-explanation">—</p>
               </div>
-              <div class="risk-gauge" aria-label="Risk score gauge">
+              <div class="risk-gauge" aria-label="Lab risk score gauge">
                 <svg class="radial-gauge" viewBox="0 0 120 96" width="120" height="96">
                   <path class="gauge-track" d="M 20.53 70.36 A 42 42 0 1 1 99.47 70.36" fill="none" stroke-width="9" stroke-linecap="round"></path>
                   <path id="v-risk-arc" class="gauge-arc" d="M 20.53 70.36 A 42 42 0 1 1 99.47 70.36" fill="none" stroke-width="9" stroke-linecap="round" stroke-dasharray="161.27" stroke-dashoffset="161.27"></path>
@@ -325,11 +695,9 @@
                   <text class="gauge-denom" x="60" y="72" text-anchor="middle">/ 100 RISK</text>
                 </svg>
                 <div id="v-risk-level" class="risk-level-text">LOW</div>
-                <div class="risk-track-sr" aria-hidden="true"><div id="v-risk-fill"></div></div>
               </div>
             </div>
 
-            <!-- Inline Human-in-the-Loop Gate -->
             <div id="inline-approval-box" class="approval-box hidden">
               <div class="approval-box-head">
                 <div class="approval-box-title">
@@ -339,17 +707,15 @@
                 <span class="mono muted-sm" id="inline-approval-id">—</span>
               </div>
               <div class="approval-box-controls" id="inline-approval-inputs">
-                <input id="inline-reviewer" class="input input-sm" type="text" value="security_reviewer" placeholder="Reviewer name" aria-label="Reviewer name">
-                <input id="inline-note" class="input input-sm" type="text" placeholder="Optional approval note" aria-label="Approval note">
+                <input id="inline-note" class="input input-sm" type="text" placeholder="Optional reviewer note" aria-label="Approval note">
               </div>
               <div class="approval-box-buttons">
                 <button type="button" class="btn btn-allow btn-sm" id="btn-inline-approve">Approve &amp; Execute</button>
-                <button type="button" class="btn btn-danger-outline btn-sm" id="btn-inline-deny">Reject</button>
+                <button type="button" class="btn btn-danger-outline btn-sm" id="btn-inline-deny">Deny</button>
                 <button type="button" class="btn btn-ghost btn-sm hidden" id="btn-inline-replay">Test Replay Attack</button>
               </div>
             </div>
 
-            <!-- Hairline Metadata Strip -->
             <div class="detail-strip">
               <div class="detail-item">
                 <span class="detail-label">Agent Identity</span>
@@ -369,87 +735,28 @@
               </div>
             </div>
 
-            <!-- Connected Vertical 5-Stage Pipeline Timeline -->
             <div class="timeline-section">
               <div class="detail-label">Evaluation Trace</div>
               <div class="pipeline-list" id="pipeline-list" aria-label="Security evaluation pipeline"></div>
             </div>
 
-            <!-- Indicators & Risk Factors -->
             <div class="meta-sections">
-              <div class="chips-section" id="indicators-section">
-                <div class="detail-label">Text Indicators (Highlight Only — Enforcement Uses Provenance)</div>
+              <div class="chips-section">
+                <div class="detail-label">Detected Indicators (Highlight Only — Enforcement Uses Provenance)</div>
                 <div class="chip-wrap" id="v-indicators-wrap"></div>
               </div>
-
               <div class="chips-section">
                 <div class="detail-label">Risk Factors</div>
                 <div class="chip-wrap" id="v-risk-factors-wrap"></div>
               </div>
-
               <div class="chips-section">
-                <div class="detail-label">Provenance Sources (Backend-Assigned Metadata)</div>
+                <div class="detail-label">Provenance Sources (Metadata Only)</div>
                 <div class="source-list" id="v-sources-list"></div>
               </div>
             </div>
           </div>
         </section>
       </div>
-    </main>
-
-    <!-- ================================================================ -->
-    <!-- TAB 2: APPROVALS & REPLAY QUEUE                                  -->
-    <!-- ================================================================ -->
-    <main id="panel-approvals" class="workspace hidden">
-      <section class="surface-card sheet-panel">
-        <div class="section-head">
-          <div>
-            <h2 class="section-title">Approvals &amp; Replay Protection</h2>
-            <p class="section-desc">Sensitive trusted actions bind to an immutable SHA-256 proposal digest and execute at most once. Try <strong>Test Replay Attack</strong> on any consumed or rejected approval.</p>
-          </div>
-          <button type="button" class="btn btn-warn btn-sm" id="btn-queue-spawn">Run Sensitive Email Example</button>
-        </div>
-        <div id="approvals-list" class="approvals-grid"></div>
-      </section>
-    </main>
-
-    <!-- ================================================================ -->
-    <!-- TAB 3: REDACTED AUDIT LOG                                        -->
-    <!-- ================================================================ -->
-    <main id="panel-audit" class="workspace hidden">
-      <section class="surface-card sheet-panel">
-        <div class="section-head">
-          <div>
-            <h2 class="section-title">Redacted Audit Log</h2>
-            <p class="section-desc">Append-only record storing SHA-256 digests and field-level metadata only — raw emails, URLs, payloads, and document bodies are never logged.</p>
-          </div>
-          <div class="filter-pills" id="audit-filters" role="group" aria-label="Filter audit entries">
-            <button type="button" class="filter-pill active" data-filter="ALL">All</button>
-            <button type="button" class="filter-pill" data-filter="ALLOW">ALLOW</button>
-            <button type="button" class="filter-pill" data-filter="BLOCK">BLOCK</button>
-            <button type="button" class="filter-pill" data-filter="REQUIRE_APPROVAL">REQUIRE_APPROVAL</button>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table class="audit-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Tool / Target</th>
-                <th>Trust</th>
-                <th>Risk</th>
-                <th>Decision</th>
-                <th>Executed</th>
-                <th>Digest</th>
-                <th>Metadata</th>
-                <th>Explanation</th>
-              </tr>
-            </thead>
-            <tbody id="audit-tbody"></tbody>
-          </table>
-        </div>
-        <div id="audit-empty" class="empty-inline hidden">No audit records yet. Run an inspection in the Live Injection Lab to generate decisions.</div>
-      </section>
     </main>
   </div>
 
