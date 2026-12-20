@@ -192,6 +192,11 @@
     pendingApproval: null,
 
     files: [],
+    drafts: [],
+    emailBackend: "sandbox",
+    emailSimulated: true,
+    editingDraftId: null,
+    draftsBusy: false,
     auditEntries: [],
     approvals: [],
     auditFilter: "ALL",
@@ -440,6 +445,11 @@
     state.provenanceSources = [];
     state.pendingApproval = null;
     state.files = [];
+    state.drafts = [];
+    state.emailBackend = "sandbox";
+    state.emailSimulated = true;
+    state.editingDraftId = null;
+    state.draftsBusy = false;
     state.auditEntries = [];
     state.approvals = [];
     state.auditFilter = "ALL";
@@ -455,6 +465,7 @@
     // Clear all user-scoped DOM containers and inputs.
     clear(document.getElementById("sessions-list"));
     clear(document.getElementById("files-list"));
+    clear(document.getElementById("drafts-list"));
     clear(document.getElementById("audit-tbody"));
     clear(document.getElementById("approvals-list"));
     clear(document.getElementById("chat-timeline"));
@@ -469,6 +480,13 @@
     document.getElementById("indicator-count-badge").className = "badge badge-neutral";
     document.getElementById("indicator-count-badge").textContent = "0 indicators";
     document.getElementById("sessions-count").textContent = "0";
+    document.getElementById("drafts-count").textContent = "0";
+    document.getElementById("drafts-empty").classList.add("hidden");
+    const adapterBadge = document.getElementById("drafts-adapter-badge");
+    if (adapterBadge) {
+      adapterBadge.className = "badge badge-approval";
+      adapterBadge.textContent = "SANDBOX EMAIL \u2014 SIMULATED";
+    }
     document.getElementById("approvals-queue-count").textContent = "0";
     document.getElementById("audit-kpi-total").textContent = "0";
     document.getElementById("audit-kpi-allowed").textContent = "0";
@@ -590,6 +608,8 @@
     if (!state.authenticated) return;
     if (tab === "audit") {
       refreshAuditAndApprovals();
+    } else if (tab === "drafts") {
+      refreshDrafts();
     } else if (tab === "workspace") {
       refreshSessions();
       if (state.activeSessionId) {
@@ -630,7 +650,7 @@
 
   async function hydrateAuthenticatedWorkspace() {
     resetLabVerdictPanel();
-    await Promise.all([refreshSessions(), refreshFiles(), refreshAuditAndApprovals()]);
+    await Promise.all([refreshSessions(), refreshFiles(), refreshDrafts(), refreshAuditAndApprovals()]);
     if (!state.authenticated) return;
     if (!state.activeSessionId && state.sessions.length > 0) {
       await loadSessionDetail(state.sessions[0].session_id);
@@ -1449,6 +1469,7 @@
       await Promise.all([
         loadSessionDetail(sessionId),
         refreshSessions(),
+        refreshDrafts(),
         refreshAuditAndApprovals(),
       ]);
 
@@ -1503,6 +1524,7 @@
       await Promise.all([
         loadSessionDetail(state.activeSessionId),
         refreshSessions(),
+        refreshDrafts(),
         refreshAuditAndApprovals(),
       ]);
 
@@ -1519,6 +1541,384 @@
       if (denyBtn) denyBtn.disabled = false;
       stopActivityIndicator();
       if (state.authenticated) renderWorkspace();
+    }
+  }
+
+  // ==========================================================================
+  // Email Drafts View (Tab 3 — Issue #18)
+  // ==========================================================================
+
+  function updateDraftsAdapterBadge() {
+    const badge = document.getElementById("drafts-adapter-badge");
+    if (!badge) return;
+    if (state.emailSimulated) {
+      badge.className = "badge badge-approval";
+      badge.textContent = "SANDBOX EMAIL \u2014 SIMULATED";
+      badge.title = "Offline sandbox adapter: stores redacted metadata only, zero real emails sent.";
+    } else {
+      badge.className = "badge badge-trust-system";
+      badge.textContent = "SMTP CONFIGURED";
+      badge.title = "Real SMTP adapter configured (" + (state.emailBackend || "smtp") + ").";
+    }
+  }
+
+  function draftStatusBadgeClass(status) {
+    if (status === "SENT") return "badge badge-allow";
+    if (status === "PENDING_APPROVAL") return "badge badge-approval";
+    if (status === "FAILED") return "badge badge-block";
+    return "badge badge-neutral";
+  }
+
+  async function refreshDrafts() {
+    if (!state.authenticated) return;
+    try {
+      const res = await apiFetch("/api/drafts?limit=100", { method: "GET" });
+      state.drafts = (res && Array.isArray(res.drafts)) ? res.drafts : [];
+      state.emailBackend = (res && res.email_backend) || "sandbox";
+      state.emailSimulated = Boolean(res ? res.simulated : true);
+      updateDraftsAdapterBadge();
+      renderDraftsList();
+    } catch (err) {
+      if (err.status !== 401) showBanner("Failed to load drafts: " + err.message, "error");
+    }
+  }
+
+  function renderDraftsList() {
+    const list = document.getElementById("drafts-list");
+    const empty = document.getElementById("drafts-empty");
+    document.getElementById("drafts-count").textContent = String(state.drafts.length);
+    clear(list);
+
+    if (!state.drafts.length) {
+      empty.classList.remove("hidden");
+      return;
+    }
+    empty.classList.add("hidden");
+
+    for (const draft of state.drafts) {
+      const status = draft.status || "DRAFT";
+      const statusClass = "draft-status-" + status.toLowerCase();
+      const card = el("article", "draft-card " + statusClass);
+      card.setAttribute("role", "listitem");
+
+      const head = el("div", "draft-card-head");
+      const titleGroup = el("div", "draft-badges");
+      titleGroup.appendChild(el("span", draftStatusBadgeClass(status), status));
+      titleGroup.appendChild(el("span", trustBadgeClass(draft.effective_trust), draft.effective_trust || "UNTRUSTED_EXTERNAL"));
+      head.appendChild(titleGroup);
+      head.appendChild(el("span", "mono muted-xs", "draft: " + shortHash(draft.draft_id, 14)));
+      card.appendChild(head);
+
+      const meta = el("div", "draft-meta-grid");
+      const toItem = el("div", "tool-meta-item");
+      toItem.appendChild(el("span", "tool-meta-label", "To"));
+      toItem.appendChild(el("span", "tool-meta-val mono", draft.to || "\u2014"));
+      meta.appendChild(toItem);
+
+      const subjItem = el("div", "tool-meta-item");
+      subjItem.appendChild(el("span", "tool-meta-label", "Subject"));
+      subjItem.appendChild(el("span", "tool-meta-val", draft.subject || "\u2014"));
+      meta.appendChild(subjItem);
+
+      const updatedItem = el("div", "tool-meta-item");
+      updatedItem.appendChild(el("span", "tool-meta-label", "Updated"));
+      updatedItem.appendChild(el("span", "tool-meta-val mono", formatTime(draft.updated_at || draft.created_at)));
+      meta.appendChild(updatedItem);
+
+      if (draft.proposal_digest) {
+        const digestItem = el("div", "tool-meta-item");
+        digestItem.appendChild(el("span", "tool-meta-label", "Proposal Digest"));
+        const digestEl = el("span", "tool-meta-val mono", shortHash(draft.proposal_digest, 16));
+        digestEl.title = draft.proposal_digest;
+        digestItem.appendChild(digestEl);
+        meta.appendChild(digestItem);
+      }
+      card.appendChild(meta);
+
+      if (status === "DRAFT" && state.editingDraftId === draft.draft_id) {
+        const form = el("form", "draft-edit-form");
+        const toId = "draft-to-" + draft.draft_id;
+        const subjId = "draft-subj-" + draft.draft_id;
+        const bodyId = "draft-body-" + draft.draft_id;
+
+        const toLabel = el("label", "field-label", "Recipient (To)");
+        toLabel.setAttribute("for", toId);
+        const toInput = el("input", "input input-sm mono");
+        toInput.id = toId;
+        toInput.type = "email";
+        toInput.maxLength = 254;
+        toInput.value = draft.to || "";
+        toInput.required = true;
+        toInput.disabled = state.draftsBusy;
+        toInput.setAttribute("aria-label", "Draft recipient email");
+
+        const subjLabel = el("label", "field-label", "Subject");
+        subjLabel.setAttribute("for", subjId);
+        const subjInput = el("input", "input input-sm");
+        subjInput.id = subjId;
+        subjInput.type = "text";
+        subjInput.maxLength = 200;
+        subjInput.value = draft.subject || "";
+        subjInput.required = true;
+        subjInput.disabled = state.draftsBusy;
+        subjInput.setAttribute("aria-label", "Draft subject");
+
+        const bodyLabel = el("label", "field-label", "Body");
+        bodyLabel.setAttribute("for", bodyId);
+        const bodyInput = el("textarea", "textarea mono");
+        bodyInput.id = bodyId;
+        bodyInput.rows = 5;
+        bodyInput.maxLength = 50000;
+        bodyInput.value = draft.body || "";
+        bodyInput.required = true;
+        bodyInput.disabled = state.draftsBusy;
+        bodyInput.setAttribute("aria-label", "Draft body");
+
+        const btnRow = el("div", "draft-actions-row");
+        const saveBtn = el("button", "btn btn-primary btn-sm", "Save Changes");
+        saveBtn.type = "submit";
+        saveBtn.disabled = state.draftsBusy;
+        const cancelBtn = el("button", "btn btn-ghost btn-sm", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.disabled = state.draftsBusy;
+        cancelBtn.addEventListener("click", () => {
+          state.editingDraftId = null;
+          renderDraftsList();
+        });
+
+        form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          handleSaveDraft(draft.draft_id, toInput.value, subjInput.value, bodyInput.value, [saveBtn, cancelBtn]);
+        });
+
+        form.appendChild(toLabel);
+        form.appendChild(toInput);
+        form.appendChild(subjLabel);
+        form.appendChild(subjInput);
+        form.appendChild(bodyLabel);
+        form.appendChild(bodyInput);
+        btnRow.appendChild(saveBtn);
+        btnRow.appendChild(cancelBtn);
+        form.appendChild(btnRow);
+        card.appendChild(form);
+      } else {
+        card.appendChild(el("pre", "draft-body-preview", draft.body || ""));
+
+        const isUntrustedOrigin = draft.effective_trust === "UNTRUSTED_EXTERNAL";
+        if (status === "DRAFT" && isUntrustedOrigin) {
+          const warnBanner = el("div", "banner banner-warn");
+          warnBanner.setAttribute("role", "alert");
+          warnBanner.appendChild(
+            el(
+              "span",
+              "",
+              "UNTRUSTED ORIGIN: This draft was influenced by untrusted external content. Verify recipient, subject, and body before requesting send approval."
+            )
+          );
+          card.appendChild(warnBanner);
+        }
+
+        const actions = el("div", "draft-actions-row");
+        if (status === "DRAFT") {
+          let ackCheckbox = null;
+          if (isUntrustedOrigin) {
+            const ackId = "draft-ack-" + draft.draft_id;
+            const ackWrap = el("label", "muted-xs");
+            ackWrap.setAttribute("for", ackId);
+            ackCheckbox = el("input", "");
+            ackCheckbox.type = "checkbox";
+            ackCheckbox.id = ackId;
+            ackCheckbox.disabled = state.draftsBusy;
+            ackWrap.appendChild(ackCheckbox);
+            ackWrap.appendChild(
+              document.createTextNode(" I reviewed this untrusted-origin draft and acknowledge requesting send approval.")
+            );
+            card.appendChild(ackWrap);
+          }
+
+          const editBtn = el("button", "btn btn-secondary btn-sm", "Edit");
+          editBtn.type = "button";
+          editBtn.disabled = state.draftsBusy;
+
+          const reqSendBtn = el("button", "btn btn-primary btn-sm", "Request Send");
+          reqSendBtn.type = "button";
+          reqSendBtn.disabled = state.draftsBusy || Boolean(ackCheckbox && !ackCheckbox.checked);
+
+          const delBtn = el("button", "btn btn-danger-outline btn-sm", "Delete");
+          delBtn.type = "button";
+          delBtn.disabled = state.draftsBusy;
+
+          if (ackCheckbox) {
+            ackCheckbox.addEventListener("change", () => {
+              reqSendBtn.disabled = state.draftsBusy || !ackCheckbox.checked;
+            });
+          }
+
+          const siblingBtns = [editBtn, reqSendBtn, delBtn];
+          editBtn.addEventListener("click", () => {
+            state.editingDraftId = draft.draft_id;
+            renderDraftsList();
+          });
+          reqSendBtn.addEventListener("click", () => {
+            const acknowledged = Boolean(ackCheckbox && ackCheckbox.checked);
+            handleRequestDraftSend(draft.draft_id, acknowledged, siblingBtns);
+          });
+          delBtn.addEventListener("click", () => {
+            handleDeleteDraft(draft.draft_id, siblingBtns);
+          });
+
+          actions.appendChild(editBtn);
+          actions.appendChild(reqSendBtn);
+          actions.appendChild(delBtn);
+        } else if (status === "PENDING_APPROVAL" && draft.approval_id) {
+          const approvalLabel = el("span", "mono muted-xs", "approval: " + shortHash(draft.approval_id, 14));
+          approvalLabel.title = draft.approval_id;
+          actions.appendChild(approvalLabel);
+
+          if (draft.proposal_digest) {
+            const approveBtn = el("button", "btn btn-allow btn-sm", "Approve & Send");
+            approveBtn.type = "button";
+            approveBtn.disabled = state.draftsBusy;
+            const denyBtn = el("button", "btn btn-danger-outline btn-sm", "Deny (Revert to Draft)");
+            denyBtn.type = "button";
+            denyBtn.disabled = state.draftsBusy;
+            approveBtn.addEventListener("click", () => {
+              handleDraftApprovalDecision(draft, "approve", approveBtn, denyBtn);
+            });
+            denyBtn.addEventListener("click", () => {
+              handleDraftApprovalDecision(draft, "deny", approveBtn, denyBtn);
+            });
+            actions.appendChild(approveBtn);
+            actions.appendChild(denyBtn);
+          }
+        } else if (status === "SENT") {
+          actions.appendChild(el("span", "muted-xs", "Dispatched at " + formatTime(draft.sent_at || draft.updated_at)));
+        } else if (status === "FAILED") {
+          actions.appendChild(
+            el("span", "muted-xs", "Delivery failed or outcome unknown \u2014 verify provider/outbox before re-sending.")
+          );
+        }
+        card.appendChild(actions);
+      }
+
+      list.appendChild(card);
+    }
+  }
+
+  async function handleSaveDraft(draftId, to, subject, body, buttons) {
+    if (state.draftsBusy) return;
+    state.draftsBusy = true;
+    const btnList = Array.isArray(buttons) ? buttons : [buttons];
+    for (const b of btnList) { if (b) b.disabled = true; }
+    try {
+      await apiFetch("/api/drafts/" + encodeURIComponent(draftId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to: to, subject: subject, body: body }),
+      });
+      state.editingDraftId = null;
+      await refreshDrafts();
+      showBanner("Draft updated safely (no email sent).", "ok");
+    } catch (err) {
+      if (err.status !== 401) showBanner("Failed to save draft: " + err.message, "error");
+    } finally {
+      state.draftsBusy = false;
+      for (const b of btnList) { if (b) b.disabled = false; }
+    }
+  }
+
+  async function handleDeleteDraft(draftId, buttons) {
+    if (state.draftsBusy) return;
+    state.draftsBusy = true;
+    const btnList = Array.isArray(buttons) ? buttons : [buttons];
+    for (const b of btnList) { if (b) b.disabled = true; }
+    try {
+      await apiFetch("/api/drafts/" + encodeURIComponent(draftId), {
+        method: "DELETE",
+      });
+      if (state.editingDraftId === draftId) state.editingDraftId = null;
+      await refreshDrafts();
+      showBanner("Draft deleted.", "ok");
+    } catch (err) {
+      if (err.status !== 401) showBanner("Failed to delete draft: " + err.message, "error");
+    } finally {
+      state.draftsBusy = false;
+      for (const b of btnList) { if (b) b.disabled = false; }
+    }
+  }
+
+  async function handleRequestDraftSend(draftId, acknowledgeUntrustedOrigin, buttons) {
+    if (state.draftsBusy) return;
+    state.draftsBusy = true;
+    const btnList = Array.isArray(buttons) ? buttons : [buttons];
+    for (const b of btnList) { if (b) b.disabled = true; }
+    try {
+      const res = await apiFetch("/api/drafts/" + encodeURIComponent(draftId) + "/request-send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acknowledge_untrusted_origin: Boolean(acknowledgeUntrustedOrigin) }),
+      });
+      if (res && res.email_backend) {
+        state.emailBackend = res.email_backend;
+        state.emailSimulated = Boolean(res.simulated);
+        updateDraftsAdapterBadge();
+      }
+      await Promise.all([refreshDrafts(), refreshAuditAndApprovals()]);
+      if (res && res.decision && res.decision.decision === "REQUIRE_APPROVAL") {
+        showBanner("Send request queued for digest-bound human approval.", "warn");
+      } else if (res && res.decision) {
+        showBanner("Send request result: " + res.decision.decision + " (" + res.decision.policy.matched_rule + ").", "error");
+      }
+    } catch (err) {
+      if (err.status !== 401) showBanner("Request send failed: " + err.message, "error");
+    } finally {
+      state.draftsBusy = false;
+      for (const b of btnList) { if (b) b.disabled = false; }
+    }
+  }
+
+  async function handleDraftApprovalDecision(draft, action, approveBtn, denyBtn) {
+    if (state.draftsBusy) return;
+    if (!draft.approval_id || !draft.proposal_digest) {
+      showBanner("Missing approval digest — refusing to submit approval.", "error");
+      return;
+    }
+    state.draftsBusy = true;
+    if (approveBtn) approveBtn.disabled = true;
+    if (denyBtn) denyBtn.disabled = true;
+    try {
+      const res = await apiFetch("/api/approvals/" + encodeURIComponent(draft.approval_id), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          decision: action,
+          expected_proposal_digest: draft.proposal_digest,
+          note: action === "approve" ? "Approved in Drafts" : "Denied in Drafts",
+        }),
+      });
+      await Promise.all([refreshDrafts(), refreshAuditAndApprovals()]);
+      const dec = res && res.decision;
+      if (action === "approve" && dec && dec.executed) {
+        showBanner(
+          state.emailSimulated
+            ? "Approved and dispatched via sandbox adapter [simulated]."
+            : "Approved and dispatched via configured SMTP adapter.",
+          "ok"
+        );
+      } else if (action === "deny") {
+        showBanner("Send denied — draft reverted to editable DRAFT status.", "warn");
+      } else {
+        showBanner(
+          "Approval result: " + (dec ? dec.decision + " (" + dec.policy.matched_rule + ")" : "failed") + ".",
+          "error"
+        );
+      }
+    } catch (err) {
+      if (err.status !== 401) showBanner("Draft approval failed: " + err.message, "error");
+    } finally {
+      state.draftsBusy = false;
+      if (approveBtn) approveBtn.disabled = false;
+      if (denyBtn) denyBtn.disabled = false;
     }
   }
 
@@ -1647,13 +2047,18 @@
 
       const head = el("div", "approval-card-head");
       head.appendChild(el("span", "mono muted-xs", shortHash(ap.approval_id, 18)));
+      const headBadges = el("div", "draft-badges");
+      if (typeof ap.note === "string" && ap.note.indexOf("origin_effective_trust=UNTRUSTED_EXTERNAL") !== -1) {
+        headBadges.appendChild(el("span", "badge badge-untrusted", "UNTRUSTED ORIGIN"));
+      }
       const stCls =
         ap.status === "PENDING"
           ? "badge badge-approval"
           : ap.status === "CONSUMED"
           ? "badge badge-allow"
           : "badge badge-block";
-      head.appendChild(el("span", stCls, ap.status));
+      headBadges.appendChild(el("span", stCls, ap.status));
+      head.appendChild(headBadges);
       card.appendChild(head);
 
       const details = el("div", "approval-meta");
@@ -1665,6 +2070,8 @@
 
       if (ap.reviewer) {
         card.appendChild(el("div", "muted-xs", "Reviewed by " + ap.reviewer + (ap.note ? " — " + ap.note : "")));
+      } else if (ap.note) {
+        card.appendChild(el("div", "muted-xs", ap.note));
       }
 
       if (state.replayNotes[ap.approval_id]) {
@@ -1760,7 +2167,7 @@
           state.activeSession = turnResult.session;
           state.activeSessionIsMock = Boolean(turnResult.is_mock);
         }
-        await Promise.all([refreshAuditAndApprovals(), refreshSessions()]);
+        await Promise.all([refreshAuditAndApprovals(), refreshSessions(), refreshDrafts()]);
         if (state.activeSessionId === linkedSessionId) {
           await loadSessionDetail(linkedSessionId);
         }
@@ -1800,7 +2207,7 @@
         document.getElementById("inline-note").value = "";
       }
 
-      await Promise.all([refreshAuditAndApprovals(), refreshSessions()]);
+      await Promise.all([refreshAuditAndApprovals(), refreshSessions(), refreshDrafts()]);
       if (state.activeSessionId) {
         await loadSessionDetail(state.activeSessionId);
       }
@@ -2355,6 +2762,7 @@
     });
 
     // Drafts
+    document.getElementById("btn-drafts-refresh").addEventListener("click", refreshDrafts);
     document.getElementById("btn-drafts-to-workspace").addEventListener("click", () => switchTab("workspace"));
 
     // Security & Audit

@@ -597,6 +597,7 @@ def test_clear_auth_state_wipes_user_scoped_dom_and_resets_lab_and_tab():
     for container_id in (
         "sessions-list",
         "files-list",
+        "drafts-list",
         "audit-tbody",
         "approvals-list",
         "chat-timeline",
@@ -613,6 +614,14 @@ def test_clear_auth_state_wipes_user_scoped_dom_and_resets_lab_and_tab():
             f"clearAuthStateAndShowLogin() must wipe #{container_id}"
         )
 
+    assert "state.drafts = []" in clear_body
+    assert "state.editingDraftId = null" in clear_body
+    assert "state.draftsBusy = false" in clear_body
+    assert 'state.emailBackend = "sandbox"' in clear_body
+    assert "state.emailSimulated = true" in clear_body
+    assert '"drafts-count"' in clear_body
+    assert '"drafts-empty"' in clear_body
+    assert '"drafts-adapter-badge"' in clear_body
     assert "state.lastLabResult = null" in clear_body
     assert 'state.auditFilter = "ALL"' in clear_body
     assert "resetLabVerdictPanel()" in clear_body
@@ -742,4 +751,71 @@ def test_accessibility_semantics_tabs_buttons_and_timeline():
     assert timelines[0].get("aria-live") != "polite", (
         "#chat-timeline must not carry aria-live='polite'"
     )
+
+
+def test_drafts_tab_fails_closed_without_digest_and_uses_allowlist_status_badge():
+    js = _read_static("app.js")
+    draft_approval_body = _extract_js_function(js, "handleDraftApprovalDecision")
+    assert re.search(
+        r"if\s*\(\s*!draft\.approval_id\s*\|\|\s*!draft\.proposal_digest\s*\)",
+        draft_approval_body,
+    ), "handleDraftApprovalDecision() must fail closed when approval_id or proposal_digest is missing"
+    assert "expected_proposal_digest: draft.proposal_digest" in draft_approval_body
+    assert "return;" in draft_approval_body
+
+    status_badge_body = _extract_js_function(js, "draftStatusBadgeClass")
+    assert "PENDING_APPROVAL" in status_badge_body
+    assert "SENT" in status_badge_body
+    assert "FAILED" in status_badge_body
+    assert "badge-neutral" in status_badge_body
+
+    # Drafts tab routes must be registered with exact methods.
+    registered_routes: Dict[str, Set[str]] = {}
+    for route in app.routes:
+        if isinstance(route, APIRoute):
+            norm_path = _normalize_route_pattern(route.path)
+            registered_routes.setdefault(norm_path, set()).update(
+                m.upper() for m in (route.methods or set())
+            )
+    expected_draft_routes = [
+        ("/api/drafts", "GET"),
+        ("/api/drafts/{param}", "GET"),
+        ("/api/drafts/{param}", "PATCH"),
+        ("/api/drafts/{param}", "DELETE"),
+        ("/api/drafts/{param}/request-send", "POST"),
+    ]
+    for path, method in expected_draft_routes:
+        assert path in registered_routes and method in registered_routes[path], (
+            f"Missing registered draft endpoint: {method} {path}"
+        )
+
+
+def test_drafts_ui_has_zero_dangerous_sinks_and_renders_via_text_content():
+    html = _read_static("index.html")
+    js = _read_static("app.js")
+    assert 'id="panel-drafts"' in html
+    assert 'id="drafts-list"' in html
+    assert 'id="drafts-adapter-badge"' in html
+
+    for fn_name in (
+        "refreshDrafts",
+        "renderDraftsList",
+        "handleSaveDraft",
+        "handleDeleteDraft",
+        "handleRequestDraftSend",
+        "handleDraftApprovalDecision",
+    ):
+        body = _extract_js_function(js, fn_name)
+        for forbidden in (
+            ".innerHTML",
+            ".outerHTML",
+            "insertAdjacentHTML",
+            "document.write(",
+            "eval(",
+            "new Function(",
+            "localStorage",
+            "sessionStorage",
+        ):
+            assert forbidden not in body, f"Forbidden pattern {forbidden!r} in {fn_name}()"
+
 

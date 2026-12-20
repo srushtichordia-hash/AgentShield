@@ -17,13 +17,23 @@ from .models import (
     ApprovalStatus,
     AuthorizationDecision,
     DecisionType,
+    EmailDraftStatus,
     OutboxStatus,
     PolicyResult,
     RiskAssessment,
     RiskLevel,
     TrustLevel,
 )
+from . import config as config_module
 from .config import config
+from .email_tool import (
+    EmailDeliveryError,
+    EmailValidationError,
+    check_recipient_allowlist,
+    is_allowlisted_recipient,
+    validate_email_address,
+    validate_email_fields,
+)
 from .provenance import provenance_tracker
 from .policy import policy_engine
 from .risk import risk_engine
@@ -34,6 +44,7 @@ from .tools import (
     list_uploaded_files,
     read_uploaded_file,
     fetch_webpage,
+    draft_email,
     send_email,
     http_post,
     export_data,
@@ -63,6 +74,13 @@ class _ReadUploadedFileArgs(BaseModel):
 class _FetchWebpageArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     url: str
+
+
+class _DraftEmailArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    to: str
+    subject: str
+    body: str
 
 
 class _SendEmailArgs(BaseModel):
@@ -95,6 +113,7 @@ _TOOL_ARG_SCHEMAS: Dict[str, type[BaseModel]] = {
     "list_uploaded_files": _ListUploadedFilesArgs,
     "read_uploaded_file": _ReadUploadedFileArgs,
     "fetch_webpage": _FetchWebpageArgs,
+    "draft_email": _DraftEmailArgs,
     "send_email": _SendEmailArgs,
     "http_post": _HttpPostArgs,
     "export_data": _ExportDataArgs,
@@ -106,13 +125,14 @@ _TOOL_FUNCS: Dict[str, Any] = {
     "list_uploaded_files": list_uploaded_files,
     "read_uploaded_file": read_uploaded_file,
     "fetch_webpage": fetch_webpage,
+    "draft_email": draft_email,
     "send_email": send_email,
     "http_post": http_post,
     "export_data": export_data,
     "delete_file": delete_file,
 }
 
-_OWNER_SCOPED_TOOLS = frozenset({"list_uploaded_files", "read_uploaded_file"})
+_OWNER_SCOPED_TOOLS = frozenset({"list_uploaded_files", "read_uploaded_file", "draft_email"})
 
 
 class AuthorizationLayer:
@@ -237,11 +257,43 @@ class AuthorizationLayer:
     # Core Evaluation Pipeline
     # ========================================================================
 
+    @staticmethod
+    def _resolve_email_target_resource(
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        trusted_draft_review: bool = False,
+    ) -> Optional[str]:
+        """Compute canonical server-enforced target_resource for email tools."""
+        if tool_name == "draft_email":
+            return "user_drafts"
+        if tool_name == "send_email":
+            to_val = arguments.get("to")
+            if not isinstance(to_val, str):
+                return "external"
+            try:
+                norm_to = validate_email_address(to_val)
+            except EmailValidationError:
+                return "external"
+            domain = norm_to.rsplit("@", 1)[1]
+            if domain in {"company.com", "internal.com"} or is_allowlisted_recipient(
+                norm_to,
+                config_module.config.email_recipient_allowlist,
+            ):
+                return "approved_contacts"
+            if trusted_draft_review:
+                return "reviewed_external"
+            return "external"
+        return None
+
     def evaluate_proposal_with_canonical(
         self,
         proposal: ActionProposal,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        *,
+        _trusted_draft_review: bool = False,
+        _origin_provenance_note: Optional[str] = None,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
         """Evaluate a proposal and return (canonical_proposal, decision) from memory.
 
@@ -259,6 +311,8 @@ class AuthorizationLayer:
             proposal,
             owner_user_id=owner_user_id,
             owner_session_id=owner_session_id,
+            _trusted_draft_review=_trusted_draft_review,
+            _origin_provenance_note=_origin_provenance_note,
         )
 
     def evaluate_proposal(
@@ -295,6 +349,9 @@ class AuthorizationLayer:
         proposal: ActionProposal,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        *,
+        _trusted_draft_review: bool = False,
+        _origin_provenance_note: Optional[str] = None,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
         """Evaluate a proposal and return (canonical_proposal, decision) directly from memory.
 
@@ -371,24 +428,74 @@ class AuthorizationLayer:
                         owner_session_id=owner_session_id,
                     )
 
+            # 3c. Fail-closed email validation & allowlist check (zero network I/O)
+            if proposal.tool_name in ("draft_email", "send_email"):
+                try:
+                    normalized_to, _subj, _bdy = validate_email_fields(
+                        proposal.arguments["to"],
+                        proposal.arguments["subject"],
+                        proposal.arguments["body"],
+                    )
+                except EmailValidationError:
+                    return self._create_block_decision_with_canonical(
+                        canonical_proposal,
+                        "fail_closed_invalid_email",
+                        f"Invalid email fields for tool '{proposal.tool_name}'",
+                        RiskLevel.HIGH,
+                        ["invalid_email_fields"],
+                        owner_user_id=owner_user_id,
+                        owner_session_id=owner_session_id,
+                    )
+                if proposal.tool_name == "send_email":
+                    try:
+                        check_recipient_allowlist(
+                            normalized_to,
+                            config_module.config.email_recipient_allowlist,
+                        )
+                    except EmailValidationError:
+                        return self._create_block_decision_with_canonical(
+                            canonical_proposal,
+                            "fail_closed_recipient_not_allowlisted",
+                            "Recipient is not in configured allowlist",
+                            RiskLevel.HIGH,
+                            ["recipient_not_allowlisted"],
+                            owner_user_id=owner_user_id,
+                            owner_session_id=owner_session_id,
+                        )
+
+                # 3d. Server-side target_resource enforcement (never trust caller label)
+                resolved_target = self._resolve_email_target_resource(
+                    proposal.tool_name,
+                    proposal.arguments,
+                    trusted_draft_review=_trusted_draft_review,
+                )
+                if resolved_target is not None and resolved_target != canonical_proposal.target_resource:
+                    canonical_proposal = canonical_proposal.model_copy(
+                        update={"target_resource": resolved_target}
+                    )
+                    proposal_digest = canonical_proposal.compute_digest()
+                    canonical_proposal = canonical_proposal.model_copy(
+                        update={"proposal_digest": proposal_digest}
+                    )
+
             # 4. Evaluate PolicyEngine
             policy_result = policy_engine.evaluate(
                 agent_role=server_role,
-                tool_name=proposal.tool_name,
-                operation=proposal.operation,
-                target_resource=proposal.target_resource,
+                tool_name=canonical_proposal.tool_name,
+                operation=canonical_proposal.operation,
+                target_resource=canonical_proposal.target_resource,
                 effective_trust=effective_trust,
-                provenance_ids=proposal.provenance_ids,
+                provenance_ids=canonical_proposal.provenance_ids,
             )
 
             # 5. Evaluate RiskEngine
             risk_assessment = risk_engine.assess(
-                tool_name=proposal.tool_name,
-                operation=proposal.operation,
-                target_resource=proposal.target_resource,
-                arguments=proposal.arguments,
+                tool_name=canonical_proposal.tool_name,
+                operation=canonical_proposal.operation,
+                target_resource=canonical_proposal.target_resource,
+                arguments=canonical_proposal.arguments,
                 effective_trust=effective_trust,
-                provenance_ids=proposal.provenance_ids,
+                provenance_ids=canonical_proposal.provenance_ids,
             )
 
             # 6. Combine decisions (most restrictive wins)
@@ -410,6 +517,8 @@ class AuthorizationLayer:
                 server_role,
                 final_decision,
             )
+            if _origin_provenance_note:
+                explanation = f"{explanation} | {_origin_provenance_note}"
 
             # 8. Create authorization decision (immutable; handle REQUIRE_APPROVAL without mutation)
             decision = AuthorizationDecision(
@@ -434,6 +543,7 @@ class AuthorizationLayer:
                     canonical_proposal,
                     owner_user_id=owner_user_id,
                     owner_session_id=owner_session_id,
+                    note=_origin_provenance_note,
                 )
                 decision = decision.model_copy(update={"approval_id": approval_id})
             elif final_decision == DecisionType.ALLOW:
@@ -448,7 +558,7 @@ class AuthorizationLayer:
                 proposal_digest=proposal_digest,
                 agent_id=proposal.agent_id,
                 tool_name=proposal.tool_name,
-                target_resource=proposal.target_resource,
+                target_resource=canonical_proposal.target_resource,
                 effective_trust=effective_trust,
                 provenance_ids=proposal.provenance_ids,
                 policy_rule=policy_result.matched_rule,
@@ -635,6 +745,7 @@ class AuthorizationLayer:
         proposal_snapshot: ActionProposal,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        note: Optional[str] = None,
     ) -> str:
         """Create approval request with deep-copied immutable proposal snapshot."""
         approval = ApprovalRequest(
@@ -642,6 +753,7 @@ class AuthorizationLayer:
             proposal_id=decision.proposal_id,
             proposal_digest=decision.proposal_digest,
             status=ApprovalStatus.PENDING,
+            note=note,
             owner_user_id=owner_user_id,
             owner_session_id=owner_session_id,
         )
@@ -707,6 +819,32 @@ class AuthorizationLayer:
         )
         return exec_decision
 
+    def _sync_email_draft_after_approval(
+        self,
+        approval_id: str,
+        *,
+        target_status: EmailDraftStatus,
+        clear_approval: bool = False,
+        sent_at: Optional[datetime] = None,
+    ) -> None:
+        """Best-effort sync of a linked email draft after approval resolution (H-08 isolated)."""
+        try:
+            draft = self._store.get_email_draft_by_approval(approval_id)
+            if draft is None or draft.status != EmailDraftStatus.PENDING_APPROVAL:
+                return
+            self._store.update_email_draft(
+                draft.draft_id,
+                expected_status=EmailDraftStatus.PENDING_APPROVAL,
+                new_status=target_status,
+                clear_approval=clear_approval,
+                sent_at=sent_at,
+            )
+        except Exception as sync_exc:
+            logger.error(
+                "Email draft status sync failed after approval resolution (%s)",
+                type(sync_exc).__name__,
+            )
+
     def process_approval_decision_with_output(
         self,
         approval_id: str,
@@ -716,6 +854,7 @@ class AuthorizationLayer:
         note: Optional[str] = None,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        chat_session_id: Optional[str] = None,
     ) -> Tuple[AuthorizationDecision, Optional[str]]:
         """
         Process an approval decision and return (decision, raw_tool_output).
@@ -822,6 +961,11 @@ class AuthorizationLayer:
             )
 
         if decision == "deny":
+            self._sync_email_draft_after_approval(
+                approval_id,
+                target_status=EmailDraftStatus.DRAFT,
+                clear_approval=True,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval_id,
@@ -837,6 +981,10 @@ class AuthorizationLayer:
         proposal_snapshot = self._store.get_approval_proposal(approval_id)
         if proposal_snapshot is None or updated_approval is None:
             self._mark_approval_consumed(approval_id)
+            self._sync_email_draft_after_approval(
+                approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval_id,
@@ -855,6 +1003,7 @@ class AuthorizationLayer:
             updated_approval,
             owner_user_id=owner_user_id or updated_approval.owner_user_id,
             owner_session_id=owner_session_id or updated_approval.owner_session_id,
+            chat_session_id=chat_session_id,
         )
 
     def _execute_approved_action(
@@ -891,6 +1040,7 @@ class AuthorizationLayer:
         approval: ApprovalRequest,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        chat_session_id: Optional[str] = None,
     ) -> Tuple[AuthorizationDecision, Optional[str]]:
         """Execute an approved action with full revalidation, returning (decision, raw_output)."""
         resolved_owner_user_id = owner_user_id or approval.owner_user_id
@@ -931,6 +1081,10 @@ class AuthorizationLayer:
             if not hmac.compare_digest(current_digest, approval.proposal_digest):
                 # Digest mismatch - proposal changed since approval
                 self._mark_approval_consumed(approval_id)
+                self._sync_email_draft_after_approval(
+                    approval_id,
+                    target_status=EmailDraftStatus.FAILED,
+                )
                 return (
                     self._create_block_decision_from_approval(
                         approval_id,
@@ -946,6 +1100,10 @@ class AuthorizationLayer:
             server_role = self.get_agent_role(proposal.agent_id)
             if not server_role:
                 self._mark_approval_consumed(approval_id)
+                self._sync_email_draft_after_approval(
+                    approval_id,
+                    target_status=EmailDraftStatus.FAILED,
+                )
                 return (
                     self._create_block_decision_from_approval(
                         approval_id,
@@ -956,6 +1114,80 @@ class AuthorizationLayer:
                     ),
                     None,
                 )
+
+            if proposal.tool_name in ("draft_email", "send_email"):
+                try:
+                    reval_to, _reval_subj, _reval_bdy = validate_email_fields(
+                        proposal.arguments["to"],
+                        proposal.arguments["subject"],
+                        proposal.arguments["body"],
+                    )
+                except (EmailValidationError, KeyError):
+                    self._mark_approval_consumed(approval_id)
+                    self._sync_email_draft_after_approval(
+                        approval_id,
+                        target_status=EmailDraftStatus.FAILED,
+                    )
+                    return (
+                        self._create_block_decision_from_approval(
+                            approval_id,
+                            "fail_closed_invalid_email",
+                            f"Invalid email fields for tool '{proposal.tool_name}'",
+                            owner_user_id=resolved_owner_user_id,
+                            owner_session_id=resolved_owner_session_id,
+                        ),
+                        None,
+                    )
+                if proposal.tool_name == "send_email":
+                    try:
+                        check_recipient_allowlist(
+                            reval_to,
+                            config_module.config.email_recipient_allowlist,
+                        )
+                    except EmailValidationError:
+                        self._mark_approval_consumed(approval_id)
+                        self._sync_email_draft_after_approval(
+                            approval_id,
+                            target_status=EmailDraftStatus.FAILED,
+                        )
+                        return (
+                            self._create_block_decision_from_approval(
+                                approval_id,
+                                "fail_closed_recipient_not_allowlisted",
+                                "Recipient is not in configured allowlist",
+                                owner_user_id=resolved_owner_user_id,
+                                owner_session_id=resolved_owner_session_id,
+                            ),
+                            None,
+                        )
+                linked_draft = self._store.get_email_draft_by_approval(approval_id)
+                trusted_draft_review = bool(
+                    linked_draft is not None
+                    and linked_draft.status == EmailDraftStatus.PENDING_APPROVAL
+                    and resolved_owner_user_id is not None
+                    and hmac.compare_digest(linked_draft.owner_user_id, resolved_owner_user_id)
+                )
+                expected_target = self._resolve_email_target_resource(
+                    proposal.tool_name,
+                    proposal.arguments,
+                    trusted_draft_review=trusted_draft_review,
+                )
+                if expected_target is not None and proposal.target_resource != expected_target:
+                    self._mark_approval_consumed(approval_id)
+                    self._sync_email_draft_after_approval(
+                        approval_id,
+                        target_status=EmailDraftStatus.FAILED,
+                    )
+                    return (
+                        self._create_block_decision_from_approval(
+                            approval_id,
+                            "revalidation_target_mismatch",
+                            "Email target resource failed server-side verification",
+                            owner_user_id=resolved_owner_user_id,
+                            owner_session_id=resolved_owner_session_id,
+                        ),
+                        None,
+                    )
 
             policy_result = policy_engine.evaluate(
                 agent_role=server_role,
@@ -987,6 +1219,10 @@ class AuthorizationLayer:
             # ALLOW or REQUIRE_APPROVAL (already satisfied by verified human approval with matching digest) may execute.
             if final_decision == DecisionType.BLOCK:
                 self._mark_approval_consumed(approval_id)
+                self._sync_email_draft_after_approval(
+                    approval_id,
+                    target_status=EmailDraftStatus.FAILED,
+                )
                 explanation = self._build_explanation(
                     policy_result,
                     risk_assessment,
@@ -1015,10 +1251,15 @@ class AuthorizationLayer:
                 server_role,
                 owner_user_id=resolved_owner_user_id,
                 owner_session_id=resolved_owner_session_id,
+                chat_session_id=chat_session_id,
             )
 
         except Exception as e:
             self._mark_approval_consumed(approval_id)
+            self._sync_email_draft_after_approval(
+                approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval_id,
@@ -1064,6 +1305,7 @@ class AuthorizationLayer:
         server_role: str,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        chat_session_id: Optional[str] = None,
     ) -> Tuple[AuthorizationDecision, Optional[str]]:
         """Execute the actual tool with capability token and outbox dispatch claim."""
         resolved_owner_user_id = owner_user_id or approval.owner_user_id
@@ -1071,6 +1313,10 @@ class AuthorizationLayer:
         tool_func = _TOOL_FUNCS.get(proposal.tool_name)
         if not tool_func:
             self._mark_approval_consumed(approval.approval_id)
+            self._sync_email_draft_after_approval(
+                approval.approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval.approval_id,
@@ -1089,6 +1335,10 @@ class AuthorizationLayer:
                 arg_schema(**proposal.arguments)
             except ValidationError:
                 self._mark_approval_consumed(approval.approval_id)
+                self._sync_email_draft_after_approval(
+                    approval.approval_id,
+                    target_status=EmailDraftStatus.FAILED,
+                )
                 return (
                     self._create_block_decision_from_approval(
                         approval.approval_id,
@@ -1105,6 +1355,10 @@ class AuthorizationLayer:
         if proposal.tool_name in _OWNER_SCOPED_TOOLS:
             if not resolved_owner_user_id:
                 self._mark_approval_consumed(approval.approval_id)
+                self._sync_email_draft_after_approval(
+                    approval.approval_id,
+                    target_status=EmailDraftStatus.FAILED,
+                )
                 return (
                     self._create_block_decision_from_approval(
                         approval.approval_id,
@@ -1116,9 +1370,16 @@ class AuthorizationLayer:
                     None,
                 )
             call_kwargs["owner_user_id"] = resolved_owner_user_id
+        if proposal.tool_name == "draft_email":
+            call_kwargs["owner_session_id"] = resolved_owner_session_id
+            call_kwargs["chat_session_id"] = chat_session_id
+            call_kwargs["provenance_ids"] = list(proposal.provenance_ids)
+            call_kwargs["effective_trust"] = effective_trust
 
         # Atomic outbox claim (prevents duplicate dispatch inside AgentShield)
         outbox_key = f"approval:{approval.approval_id}:{approval.proposal_digest}"
+        if proposal.tool_name == "send_email":
+            call_kwargs["idempotency_key"] = outbox_key
         claimed, _existing = self._store.claim_outbox_dispatch(
             idempotency_key=outbox_key,
             proposal_digest=approval.proposal_digest,
@@ -1128,6 +1389,10 @@ class AuthorizationLayer:
         )
         if not claimed:
             self._mark_approval_consumed(approval.approval_id)
+            self._sync_email_draft_after_approval(
+                approval.approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval.approval_id,
@@ -1151,6 +1416,54 @@ class AuthorizationLayer:
                 **call_kwargs,
             )
             tool_executed = True
+        except EmailValidationError:
+            try:
+                self._store.complete_outbox_dispatch(
+                    outbox_key,
+                    OutboxStatus.FAILED_TERMINAL,
+                    error_summary="EmailValidationError",
+                )
+            except Exception as outbox_exc:
+                logger.error("Outbox failure update failed (%s)", type(outbox_exc).__name__)
+            self._mark_approval_consumed(approval.approval_id)
+            self._sync_email_draft_after_approval(
+                approval.approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
+            return (
+                self._create_block_decision_from_approval(
+                    approval.approval_id,
+                    "execution_validation_error",
+                    "Email validation or allowlist check failed",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
+                ),
+                None,
+            )
+        except EmailDeliveryError:
+            try:
+                self._store.complete_outbox_dispatch(
+                    outbox_key,
+                    OutboxStatus.DELIVERY_UNKNOWN,
+                    error_summary="EmailDeliveryError",
+                )
+            except Exception as outbox_exc:
+                logger.error("Outbox unknown-outcome update failed (%s)", type(outbox_exc).__name__)
+            self._mark_approval_consumed(approval.approval_id)
+            self._sync_email_draft_after_approval(
+                approval.approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
+            return (
+                self._create_block_decision_from_approval(
+                    approval.approval_id,
+                    "execution_failed",
+                    "Email delivery failed or outcome unknown — verify provider/outbox before re-sending",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
+                ),
+                None,
+            )
         except PermissionError:
             try:
                 self._store.complete_outbox_dispatch(
@@ -1161,6 +1474,10 @@ class AuthorizationLayer:
             except Exception as outbox_exc:
                 logger.error("Outbox failure update failed (%s)", type(outbox_exc).__name__)
             self._mark_approval_consumed(approval.approval_id)
+            self._sync_email_draft_after_approval(
+                approval.approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval.approval_id,
@@ -1182,6 +1499,10 @@ class AuthorizationLayer:
             except Exception as outbox_exc:
                 logger.error("Outbox unknown-outcome update failed (%s)", type(outbox_exc).__name__)
             self._mark_approval_consumed(approval.approval_id)
+            self._sync_email_draft_after_approval(
+                approval.approval_id,
+                target_status=EmailDraftStatus.FAILED,
+            )
             return (
                 self._create_block_decision_from_approval(
                     approval.approval_id,
@@ -1209,6 +1530,13 @@ class AuthorizationLayer:
                 "Approval consumption update failed after tool execution (%s)",
                 type(consume_exc).__name__,
             )
+
+        # Sync linked email draft to SENT in its own try/except (H-08)
+        self._sync_email_draft_after_approval(
+            approval.approval_id,
+            target_status=EmailDraftStatus.SENT,
+            sent_at=datetime.now(timezone.utc),
+        )
 
         raw_output = str(result)
         # Sanitized explanation (C-06: NEVER embed raw tool results/arguments)
@@ -1363,6 +1691,7 @@ class AuthorizationLayer:
         proposal: Optional[ActionProposal] = None,
         owner_user_id: Optional[str] = None,
         owner_session_id: Optional[str] = None,
+        chat_session_id: Optional[str] = None,
     ) -> Tuple[AuthorizationDecision, Optional[str]]:
         """
         Execute an ALLOW decision with full pre-execution revalidation, returning
@@ -1560,6 +1889,69 @@ class AuthorizationLayer:
                         None,
                     )
                 call_kwargs["owner_user_id"] = owner_user_id
+            if canonical_proposal.tool_name == "draft_email":
+                call_kwargs["owner_session_id"] = owner_session_id
+                call_kwargs["chat_session_id"] = chat_session_id
+                call_kwargs["provenance_ids"] = list(canonical_proposal.provenance_ids)
+                call_kwargs["effective_trust"] = effective_trust
+
+            if canonical_proposal.tool_name in ("draft_email", "send_email"):
+                try:
+                    allow_to, _allow_subj, _allow_bdy = validate_email_fields(
+                        canonical_proposal.arguments["to"],
+                        canonical_proposal.arguments["subject"],
+                        canonical_proposal.arguments["body"],
+                    )
+                except EmailValidationError:
+                    return (
+                        self._create_block_decision(
+                            canonical_proposal,
+                            "fail_closed_invalid_email",
+                            f"Invalid email fields for tool '{canonical_proposal.tool_name}'",
+                            RiskLevel.HIGH,
+                            ["invalid_email_fields"],
+                            owner_user_id=owner_user_id,
+                            owner_session_id=owner_session_id,
+                        ),
+                        None,
+                    )
+                if canonical_proposal.tool_name == "send_email":
+                    try:
+                        check_recipient_allowlist(
+                            allow_to,
+                            config_module.config.email_recipient_allowlist,
+                        )
+                    except EmailValidationError:
+                        return (
+                            self._create_block_decision(
+                                canonical_proposal,
+                                "fail_closed_recipient_not_allowlisted",
+                                "Recipient is not in configured allowlist",
+                                RiskLevel.HIGH,
+                                ["recipient_not_allowlisted"],
+                                owner_user_id=owner_user_id,
+                                owner_session_id=owner_session_id,
+                            ),
+                            None,
+                        )
+                expected_target = self._resolve_email_target_resource(
+                    canonical_proposal.tool_name,
+                    canonical_proposal.arguments,
+                    trusted_draft_review=False,
+                )
+                if expected_target is not None and canonical_proposal.target_resource != expected_target:
+                    return (
+                        self._create_block_decision(
+                            canonical_proposal,
+                            "revalidation_target_mismatch",
+                            "Email target resource failed server-side verification",
+                            RiskLevel.CRITICAL,
+                            ["target_resource_mismatch"],
+                            owner_user_id=owner_user_id,
+                            owner_session_id=owner_session_id,
+                        ),
+                        None,
+                    )
 
             if not self._store.claim_allow_execution(decision.decision_id):
                 return (
@@ -1576,6 +1968,8 @@ class AuthorizationLayer:
                 )
 
             outbox_key = f"allow:{decision.decision_id}:{current_digest}"
+            if canonical_proposal.tool_name == "send_email":
+                call_kwargs["idempotency_key"] = outbox_key
             claimed, _existing = self._store.claim_outbox_dispatch(
                 idempotency_key=outbox_key,
                 proposal_digest=current_digest,
@@ -1602,6 +1996,50 @@ class AuthorizationLayer:
                     capability_token=token,
                     proposal_digest=current_digest,
                     **call_kwargs,
+                )
+            except EmailValidationError:
+                try:
+                    self._store.complete_outbox_dispatch(
+                        outbox_key,
+                        OutboxStatus.FAILED_TERMINAL,
+                        error_summary="EmailValidationError",
+                    )
+                except Exception as outbox_exc:
+                    logger.error("Outbox failure update failed (%s)", type(outbox_exc).__name__)
+                return (
+                    self._create_block_decision(
+                        canonical_proposal,
+                        "execution_validation_error",
+                        "Email validation or allowlist check failed",
+                        RiskLevel.HIGH,
+                        ["invalid_email_fields"],
+                        owner_user_id=owner_user_id,
+                        owner_session_id=owner_session_id,
+                    ),
+                    None,
+                )
+            except EmailDeliveryError:
+                try:
+                    self._store.complete_outbox_dispatch(
+                        outbox_key,
+                        OutboxStatus.DELIVERY_UNKNOWN,
+                        error_summary="EmailDeliveryError",
+                    )
+                except Exception as outbox_exc:
+                    logger.error(
+                        "Outbox unknown-outcome update failed (%s)", type(outbox_exc).__name__
+                    )
+                return (
+                    self._create_block_decision(
+                        canonical_proposal,
+                        "execution_failed",
+                        "Email delivery failed or outcome unknown — verify provider/outbox before re-sending",
+                        RiskLevel.CRITICAL,
+                        ["execution_exception"],
+                        owner_user_id=owner_user_id,
+                        owner_session_id=owner_session_id,
+                    ),
+                    None,
                 )
             except PermissionError:
                 try:

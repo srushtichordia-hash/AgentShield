@@ -25,6 +25,7 @@ os.environ.pop("GEMINI_API_KEY", None)
 os.environ.pop("GOOGLE_API_KEY", None)
 
 from agentshield import config as config_module  # noqa: E402
+from agentshield import email_tool  # noqa: E402
 from agentshield import tools  # noqa: E402
 from agentshield.audit import audit_logger  # noqa: E402
 from agentshield.auth import auth_service  # noqa: E402
@@ -55,11 +56,14 @@ def isolated_global_state(tmp_path, monkeypatch):
     default_state_store.clear_resource_owners()
     default_state_store.clear_chat_state()
     default_state_store.clear_uploaded_files()
+    default_state_store.clear_email_drafts()
+    email_tool.reset_email_adapter()
     tools._clear_registry()
 
     yield
 
     tools._clear_registry()
+    email_tool.reset_email_adapter()
     provenance_tracker._sources.clear()
     provenance_tracker._provenance_chain.clear()
     default_state_store.clear_users()
@@ -67,6 +71,7 @@ def isolated_global_state(tmp_path, monkeypatch):
     default_state_store.clear_resource_owners()
     default_state_store.clear_chat_state()
     default_state_store.clear_uploaded_files()
+    default_state_store.clear_email_drafts()
 
 
 @pytest.fixture

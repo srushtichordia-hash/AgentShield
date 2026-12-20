@@ -346,6 +346,7 @@ def test_sqlite_lazy_init_permissions_and_schema_scope(tmp_path):
             "chat_messages",
             "chat_tool_events",
             "uploaded_files",
+            "email_drafts",
         }
         assert tables == expected_tables
     finally:

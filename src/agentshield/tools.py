@@ -7,16 +7,19 @@ import hmac
 import json
 import secrets
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from . import config as config_module
+from . import email_tool
 from . import file_store as file_store_module
 from . import storage as storage_module
 from . import web_tool
+from .email_tool import check_recipient_allowlist, validate_email_fields
 from .file_store import validate_and_extract_upload
-from .models import TrustLevel
+from .models import EmailDraftRecord, EmailDraftStatus, TrustLevel
 
 
 @dataclass(frozen=True)
@@ -333,35 +336,126 @@ def fetch_webpage(
     )
 
 
+def draft_email(
+    capability_token: str,
+    proposal_digest: str,
+    to: str,
+    subject: str,
+    body: str,
+    owner_user_id: Optional[str] = None,
+    owner_session_id: Optional[str] = None,
+    chat_session_id: Optional[str] = None,
+    provenance_ids: Optional[List[str]] = None,
+    effective_trust: Optional[TrustLevel] = None,
+) -> str:
+    """Persist a safe local email draft without performing any network dispatch.
+
+    Logs ONLY redacted metadata (draft_id, recipient_domain, subject_len, body_len).
+    """
+    _require_capability(capability_token, proposal_digest, "draft_email")
+    if not owner_user_id:
+        raise PermissionError("Owner identity required for draft_email")
+
+    normalized_to, valid_subject, valid_body = validate_email_fields(to, subject, body)
+    recipient_domain = normalized_to.rsplit("@", 1)[1]
+    now = datetime.now(timezone.utc)
+    resolved_trust = (
+        effective_trust
+        if isinstance(effective_trust, TrustLevel)
+        else TrustLevel(effective_trust)
+        if isinstance(effective_trust, str)
+        else TrustLevel.UNTRUSTED_EXTERNAL
+    )
+    draft = EmailDraftRecord(
+        draft_id=str(uuid.uuid4()),
+        owner_user_id=owner_user_id,
+        owner_session_id=owner_session_id,
+        chat_session_id=chat_session_id,
+        to=normalized_to,
+        subject=valid_subject,
+        body=valid_body,
+        provenance_ids=list(provenance_ids or []),
+        effective_trust=resolved_trust,
+        status=EmailDraftStatus.DRAFT,
+        approval_id=None,
+        proposal_digest=None,
+        sent_at=None,
+        created_at=now,
+        updated_at=now,
+    )
+    storage_module.default_state_store.create_email_draft(draft)
+
+    result = json.dumps(
+        {
+            "draft_id": draft.draft_id,
+            "status": draft.status.value,
+            "recipient_domain": recipient_domain,
+            "subject_len": len(valid_subject),
+            "body_len": len(valid_body),
+        },
+        separators=(",", ":"),
+    )
+    _tool_registry.log_execution(
+        "draft_email",
+        {
+            "draft_id": draft.draft_id,
+            "recipient_domain": recipient_domain,
+            "subject_len": len(valid_subject),
+            "body_len": len(valid_body),
+        },
+        capability_token,
+        executed=True,
+        result=f"drafted:{draft.draft_id}",
+    )
+    return result
+
+
 def send_email(
     capability_token: str,
     proposal_digest: str,
     to: str,
     subject: str,
     body: str,
+    idempotency_key: Optional[str] = None,
 ) -> str:
-    """
-    Mock send_email tool.
+    """Validate, allowlist-check, and dispatch an email via the configured adapter.
 
-    Args:
-        capability_token: Capability token from AuthorizationLayer
-        proposal_digest: SHA-256 digest of the proposal
-        to: Recipient email address
-        subject: Email subject
-        body: Email body
-
-    Returns:
-        Mock send confirmation
-
-    Raises:
-        PermissionError: If capability token is invalid
+    Logs ONLY redacted metadata (provider, simulated, recipient_domain,
+    subject_len, body_len) — never raw recipient, subject, or body.
     """
     _require_capability(capability_token, proposal_digest, "send_email")
 
-    result = f"Email queued (subject_len={len(subject)}, body_len={len(body)}) [mock]"
+    normalized_to, valid_subject, valid_body = validate_email_fields(to, subject, body)
+    check_recipient_allowlist(
+        normalized_to,
+        config_module.config.email_recipient_allowlist,
+    )
+
+    adapter = email_tool.get_email_adapter()
+    dispatch = adapter.send(
+        to=normalized_to,
+        subject=valid_subject,
+        body=valid_body,
+        idempotency_key=idempotency_key or proposal_digest,
+    )
+
+    suffix = " [sandbox]" if dispatch.simulated else ""
+    result = (
+        f"Email dispatched via {dispatch.provider} "
+        f"(message_id={dispatch.message_id}, "
+        f"recipient_domain={dispatch.recipient_domain}, "
+        f"subject_len={len(valid_subject)}, "
+        f"body_len={len(valid_body)}){suffix}"
+    )
     _tool_registry.log_execution(
         "send_email",
-        {"to": to, "subject": subject, "body": body},
+        {
+            "provider": dispatch.provider,
+            "simulated": dispatch.simulated,
+            "recipient_domain": dispatch.recipient_domain,
+            "subject_len": len(valid_subject),
+            "body_len": len(valid_body),
+        },
         capability_token,
         executed=True,
         result=result,
@@ -508,6 +602,7 @@ __all__ = [
     "list_uploaded_files",
     "read_uploaded_file",
     "fetch_webpage",
+    "draft_email",
     "send_email",
     "http_post",
     "export_data",

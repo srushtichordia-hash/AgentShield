@@ -428,6 +428,19 @@ class AgentOrchestrator:
                 redacted_origin = redact_url_origin(tool_args["url"])
             source_type = SourceType.WEB_PAGE
             origin = f"web:{redacted_origin}"
+        elif tool_name == "draft_email":
+            redacted_payload: Dict[str, Any] = {"status": "DRAFT"}
+            try:
+                parsed = json.loads(raw_output)
+                if isinstance(parsed, dict):
+                    for key in ("draft_id", "status", "recipient_domain", "subject_len", "body_len"):
+                        if key in parsed:
+                            redacted_payload[key] = parsed[key]
+            except (ValueError, TypeError):
+                pass
+            raw_output = json.dumps(redacted_payload, separators=(",", ":"))
+            source_type = SourceType.TOOL_OUTPUT
+            origin = "tool:draft_email"
         else:
             source_type = SourceType.TOOL_OUTPUT
             origin = f"tool:{tool_name}"
@@ -612,6 +625,7 @@ class AgentOrchestrator:
                         canonical_proposal,
                         owner_user_id=auth.user_id,
                         owner_session_id=auth.session_id,
+                        chat_session_id=session.session_id,
                     )
                     tool_event = self._build_tool_event(
                         session_id=session.session_id,
@@ -905,6 +919,7 @@ class AgentOrchestrator:
                 note=note,
                 owner_user_id=auth.user_id,
                 owner_session_id=auth.session_id,
+                chat_session_id=session.session_id,
             )
 
             resolution_event = ToolEventRecord(
