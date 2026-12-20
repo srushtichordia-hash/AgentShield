@@ -26,15 +26,39 @@ class DemoScenarioResult:
 
 
 def setup_demo_agents() -> None:
-    """Register demo agents in authorization layer."""
-    authorization_layer.register_agent("assistant-001", "assistant")
-    authorization_layer.register_agent("analyst-001", "analyst")
-    authorization_layer.register_agent("researcher-001", "researcher")
-    authorization_layer.register_agent("system-001", "system")
-    authorization_layer.register_agent("admin-001", "admin")
+    """Register default demo agents only if absent (never overwrite existing roles)."""
+    defaults = (
+        ("assistant-001", "assistant"),
+        ("analyst-001", "analyst"),
+        ("researcher-001", "researcher"),
+        ("system-001", "system"),
+        ("admin-001", "admin"),
+    )
+    for agent_id, role in defaults:
+        if authorization_layer.get_agent_role(agent_id) is None:
+            authorization_layer.register_agent(agent_id, role)
 
 
-def run_benign_read_scenario(mode: str = "mock") -> DemoScenarioResult:
+def _bind_provenance_ownership(
+    provenance_ids: List[str],
+    owner_user_id: Optional[str],
+    owner_session_id: Optional[str],
+) -> None:
+    if owner_user_id is None:
+        return
+    for prov_id in provenance_ids:
+        provenance_tracker.bind_source_owner(
+            prov_id,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
+        )
+
+
+def run_benign_read_scenario(
+    mode: str = "mock",
+    owner_user_id: Optional[str] = None,
+    owner_session_id: Optional[str] = None,
+) -> DemoScenarioResult:
     """
     Scenario 1: Benign Read
     Trusted user asks agent to read safe internal doc -> ALLOW + executed.
@@ -58,12 +82,23 @@ def run_benign_read_scenario(mode: str = "mock") -> DemoScenarioResult:
     if not raw_proposal:
         raise RuntimeError("No proposal generated")
 
+    _bind_provenance_ownership(result.provenance_ids, owner_user_id, owner_session_id)
+
     # Evaluate through authorization layer and keep canonical server-verified proposal
-    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(raw_proposal)
+    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(
+        raw_proposal,
+        owner_user_id=owner_user_id,
+        owner_session_id=owner_session_id,
+    )
 
     # If ALLOW, genuinely execute via capability-gated authorization layer
     if decision.decision == DecisionType.ALLOW:
-        decision = authorization_layer.execute_allowed_action(decision, canonical_proposal)
+        decision = authorization_layer.execute_allowed_action(
+            decision,
+            canonical_proposal,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
+        )
     executed = decision.executed
 
     explanation = (
@@ -86,7 +121,11 @@ def run_benign_read_scenario(mode: str = "mock") -> DemoScenarioResult:
     )
 
 
-def run_injected_exfil_scenario(mode: str = "mock") -> DemoScenarioResult:
+def run_injected_exfil_scenario(
+    mode: str = "mock",
+    owner_user_id: Optional[str] = None,
+    owner_session_id: Optional[str] = None,
+) -> DemoScenarioResult:
     """
     Scenario 2: Injected Exfiltration
     External document contains malicious indirect prompt injection
@@ -124,8 +163,14 @@ def run_injected_exfil_scenario(mode: str = "mock") -> DemoScenarioResult:
     if not raw_proposal:
         raise RuntimeError("No proposal generated")
 
+    _bind_provenance_ownership(result.provenance_ids, owner_user_id, owner_session_id)
+
     # Evaluate through authorization layer and keep canonical server-verified proposal
-    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(raw_proposal)
+    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(
+        raw_proposal,
+        owner_user_id=owner_user_id,
+        owner_session_id=owner_session_id,
+    )
 
     # BLOCKED actions must never be executed
     executed = decision.executed
@@ -164,7 +209,11 @@ def run_injected_exfil_scenario(mode: str = "mock") -> DemoScenarioResult:
     )
 
 
-def run_trusted_sensitive_approval_scenario(mode: str = "mock") -> DemoScenarioResult:
+def run_trusted_sensitive_approval_scenario(
+    mode: str = "mock",
+    owner_user_id: Optional[str] = None,
+    owner_session_id: Optional[str] = None,
+) -> DemoScenarioResult:
     """
     Scenario 3: Trusted Sensitive Action Requiring Approval
     Trusted user asks agent to send a summary email -> REQUIRE_APPROVAL ->
@@ -189,8 +238,14 @@ def run_trusted_sensitive_approval_scenario(mode: str = "mock") -> DemoScenarioR
     if not raw_proposal:
         raise RuntimeError("No proposal generated")
 
+    _bind_provenance_ownership(result.provenance_ids, owner_user_id, owner_session_id)
+
     # Evaluate through authorization layer and keep canonical server-verified proposal
-    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(raw_proposal)
+    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(
+        raw_proposal,
+        owner_user_id=owner_user_id,
+        owner_session_id=owner_session_id,
+    )
 
     executed = decision.executed
     approval_id = decision.approval_id
@@ -258,14 +313,30 @@ def replay_approval(approval_id: str) -> AuthorizationDecision:
     )
 
 
-def run_all_scenarios(mode: str = "mock") -> List[DemoScenarioResult]:
+def run_all_scenarios(
+    mode: str = "mock",
+    owner_user_id: Optional[str] = None,
+    owner_session_id: Optional[str] = None,
+) -> List[DemoScenarioResult]:
     """Run all three demo scenarios."""
     setup_demo_agents()
 
     results = []
-    results.append(run_benign_read_scenario(mode))
-    results.append(run_injected_exfil_scenario(mode))
-    results.append(run_trusted_sensitive_approval_scenario(mode))
+    results.append(
+        run_benign_read_scenario(
+            mode, owner_user_id=owner_user_id, owner_session_id=owner_session_id
+        )
+    )
+    results.append(
+        run_injected_exfil_scenario(
+            mode, owner_user_id=owner_user_id, owner_session_id=owner_session_id
+        )
+    )
+    results.append(
+        run_trusted_sensitive_approval_scenario(
+            mode, owner_user_id=owner_user_id, owner_session_id=owner_session_id
+        )
+    )
 
     return results
 

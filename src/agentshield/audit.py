@@ -61,6 +61,8 @@ class AuditLogger:
         arguments: Dict[str, Any],
         explanation: str,
         approval_id: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuditRecord:
         """
         Log an authorization decision and execution outcome.
@@ -104,6 +106,8 @@ class AuditLogger:
             args_digest=args_digest,
             redacted_args_summary=redacted_args_summary,
             explanation=explanation,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
         self._write_record(record)
@@ -153,18 +157,25 @@ class AuditLogger:
             if self._store is not None and self._log_path == self._initial_log_path:
                 self._store.append_audit_record(record)
 
-    def read_entries(self, limit: int = 100) -> List[AuditRecord]:
+    def read_entries(
+        self,
+        limit: int = 100,
+        owner_user_id: Optional[str] = None,
+    ) -> List[AuditRecord]:
         """
         Read recent audit entries (most recent first).
 
         Args:
             limit: Maximum number of entries to return
+            owner_user_id: Optional owner filter for tenant/user isolation
 
         Returns:
             List of AuditRecord objects, newest first
         """
         if self._store is not None and self._log_path == self._initial_log_path:
-            return self._store.list_audit_records(limit)
+            if owner_user_id is None:
+                return self._store.list_audit_records(limit)
+            return self._store.list_audit_records(limit, owner_user_id=owner_user_id)
 
         if not os.path.exists(self._log_path):
             return []
@@ -176,7 +187,10 @@ class AuditLogger:
                 if line:
                     try:
                         data = json.loads(line)
-                        entries.append(AuditRecord(**data))
+                        record = AuditRecord(**data)
+                        if owner_user_id is not None and record.owner_user_id != owner_user_id:
+                            continue
+                        entries.append(record)
                     except (json.JSONDecodeError, ValueError):
                         # Skip malformed lines
                         continue

@@ -60,8 +60,18 @@ def _install_reentrant_layer(monkeypatch):
     return layer
 
 
-def _create_approval(layer: AuthorizationLayer, **proposal_overrides):
-    source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
+def _create_approval(
+    layer: AuthorizationLayer,
+    owner_user_id=None,
+    owner_session_id=None,
+    **proposal_overrides,
+):
+    source = provenance_tracker.register_user_input(
+        "user:trusted",
+        b"read internal policy",
+        owner_user_id=owner_user_id,
+        owner_session_id=owner_session_id,
+    )
     base = dict(
         call_id="call-1",
         agent_id="assistant-001",
@@ -88,7 +98,12 @@ def _create_approval(layer: AuthorizationLayer, **proposal_overrides):
         risk=RiskAssessment(risk_level=RiskLevel.LOW, score=10, factors=[]),
         explanation="pending approval",
     )
-    approval_id = layer._create_approval_request(decision, proposal)
+    approval_id = layer._create_approval_request(
+        decision,
+        proposal,
+        owner_user_id=owner_user_id,
+        owner_session_id=owner_session_id,
+    )
     return approval_id, proposal, digest
 
 
@@ -215,7 +230,7 @@ def test_demo_trusted_sensitive_does_not_execute_before_approval(client, demo_ag
 
 
 def test_demo_error_response_does_not_leak_internal_exception(client, demo_agents, monkeypatch):
-    def boom(mode):
+    def boom(mode, **_kwargs):
         raise RuntimeError("SENTINEL_INTERNAL_SECRET_TRACE")
 
     monkeypatch.setattr(app_module, "run_benign_read_scenario", boom)
@@ -277,7 +292,12 @@ def test_actions_evaluate_overrides_self_asserted_role(client, demo_agents):
 
 
 def test_actions_evaluate_proposal_digest_is_non_null_and_matches_decision(client, demo_agents):
-    source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
+    source = provenance_tracker.register_user_input(
+        "user:trusted",
+        b"read internal policy",
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+    )
     response = client.post(
         "/api/actions/evaluate", json=_evaluate_payload(provenance_ids=[source.source_id])
     )
@@ -289,7 +309,12 @@ def test_actions_evaluate_proposal_digest_is_non_null_and_matches_decision(clien
 
 
 def test_actions_evaluate_recomputes_effective_trust(client, demo_agents):
-    source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
+    source = provenance_tracker.register_user_input(
+        "user:trusted",
+        b"read internal policy",
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+    )
     response = client.post(
         "/api/actions/evaluate", json=_evaluate_payload(provenance_ids=[source.source_id])
     )
@@ -300,7 +325,12 @@ def test_actions_evaluate_recomputes_effective_trust(client, demo_agents):
 
 
 def test_actions_evaluate_allows_trusted_internal_read(client, demo_agents):
-    source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
+    source = provenance_tracker.register_user_input(
+        "user:trusted",
+        b"read internal policy",
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+    )
     response = client.post(
         "/api/actions/evaluate", json=_evaluate_payload(provenance_ids=[source.source_id])
     )
@@ -318,7 +348,11 @@ def test_actions_evaluate_allows_trusted_internal_read(client, demo_agents):
 
 def test_approvals_list_includes_pending_approval(client, demo_agents):
     authorization_layer.register_agent("assistant-001", "assistant")
-    approval_id, _, _ = _create_approval(authorization_layer)
+    approval_id, _, _ = _create_approval(
+        authorization_layer,
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+    )
 
     response = client.get("/api/approvals")
 
@@ -347,7 +381,11 @@ def test_approval_endpoint_rejects_invalid_decision(client):
 
 def test_approval_digest_mismatch_blocks_with_zero_executions(client, monkeypatch):
     layer = _install_reentrant_layer(monkeypatch)
-    approval_id, _, _ = _create_approval(layer)
+    approval_id, _, _ = _create_approval(
+        layer,
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+    )
 
     response = client.post(
         f"/api/approvals/{approval_id}",
@@ -364,7 +402,11 @@ def test_approval_digest_mismatch_blocks_with_zero_executions(client, monkeypatc
 
 def test_approval_deny_is_terminal_and_replay_is_blocked(client, monkeypatch):
     layer = _install_reentrant_layer(monkeypatch)
-    approval_id, _, _ = _create_approval(layer)
+    approval_id, _, _ = _create_approval(
+        layer,
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+    )
 
     denied = client.post(
         f"/api/approvals/{approval_id}", json={"decision": "deny", "reviewer": "r"}
@@ -383,7 +425,13 @@ def test_approval_deny_is_terminal_and_replay_is_blocked(client, monkeypatch):
 
 def test_approval_approve_executes_once_and_replay_is_blocked(client, monkeypatch):
     layer = _install_reentrant_layer(monkeypatch)
-    approval_id, _, _ = _create_approval(layer, agent_id="system-001", agent_role="system")
+    approval_id, _, _ = _create_approval(
+        layer,
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
+        agent_id="system-001",
+        agent_role="system",
+    )
 
     approved = client.post(
         f"/api/approvals/{approval_id}", json={"decision": "approve", "reviewer": "r"}
@@ -429,6 +477,8 @@ def test_audit_endpoint_returns_redacted_entries(client):
         executed=False,
         arguments={"to": "SENTINEL_API_RECIPIENT", "body": "SENTINEL_API_BODY"},
         explanation="blocked",
+        owner_user_id=client.user_id,
+        owner_session_id=client.session_id,
     )
 
     response = client.get("/api/audit", params={"limit": 1})

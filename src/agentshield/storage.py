@@ -24,6 +24,7 @@ callers never perform unsafe blind duplicate retries.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -46,7 +47,9 @@ from .models import (
     AuditRecord,
     OutboxEntry,
     OutboxStatus,
+    SessionRecord,
     SourceRecord,
+    UserRecord,
 )
 
 T = TypeVar("T")
@@ -193,6 +196,14 @@ def _validate_save_approval(
         raise ValueError(
             f"Cannot change proposal_digest for existing approval {incoming.approval_id!r}."
         )
+    if existing.owner_user_id != incoming.owner_user_id:
+        raise ValueError(
+            f"Cannot change owner_user_id for existing approval {incoming.approval_id!r}."
+        )
+    if existing.owner_session_id != incoming.owner_session_id:
+        raise ValueError(
+            f"Cannot change owner_session_id for existing approval {incoming.approval_id!r}."
+        )
     if incoming.status == existing.status:
         raise ValueError(
             f"Same-status overwrite is not allowed for approval {incoming.approval_id!r} "
@@ -208,6 +219,16 @@ def _validate_save_approval(
         existing.status == ApprovalStatus.APPROVED
         and incoming.status == ApprovalStatus.CONSUMED
     ):
+        if incoming.owner_user_id != existing.owner_user_id:
+            raise ValueError(
+                f"Cannot change owner_user_id for approval {incoming.approval_id!r} "
+                "during APPROVED -> CONSUMED transition."
+            )
+        if incoming.owner_session_id != existing.owner_session_id:
+            raise ValueError(
+                f"Cannot change owner_session_id for approval {incoming.approval_id!r} "
+                "during APPROVED -> CONSUMED transition."
+            )
         if incoming.reviewer != existing.reviewer:
             raise ValueError(
                 f"Cannot change reviewer for approval {incoming.approval_id!r} "
@@ -495,7 +516,9 @@ class StateStore(ABC):
     def append_audit_record(self, record: AuditRecord) -> None: ...
 
     @abstractmethod
-    def list_audit_records(self, limit: int = 100) -> List[AuditRecord]:
+    def list_audit_records(
+        self, limit: int = 100, owner_user_id: Optional[str] = None
+    ) -> List[AuditRecord]:
         """Return redacted audit records, newest first."""
 
     @abstractmethod
@@ -546,6 +569,67 @@ class StateStore(ABC):
     @abstractmethod
     def list_outbox_entries(self, limit: int = 100) -> List[OutboxEntry]:
         """Return execution outbox entries, newest first."""
+
+    # --- Users (Issue #14) ---
+    @abstractmethod
+    def create_user(self, user: UserRecord) -> None: ...
+
+    @abstractmethod
+    def get_user_by_username(self, username: str) -> Optional[UserRecord]: ...
+
+    @abstractmethod
+    def get_user_by_id(self, user_id: str) -> Optional[UserRecord]: ...
+
+    @abstractmethod
+    def clear_users(self) -> None: ...
+
+    # --- Sessions (Issue #14) ---
+    @abstractmethod
+    def create_session(self, session: SessionRecord) -> None: ...
+
+    @abstractmethod
+    def get_session_by_token_hash(self, token_hash: str) -> Optional[SessionRecord]: ...
+
+    @abstractmethod
+    def get_session_by_id(self, session_id: str) -> Optional[SessionRecord]: ...
+
+    @abstractmethod
+    def touch_session(self, session_id: str, last_seen_at: datetime) -> bool: ...
+
+    @abstractmethod
+    def revoke_session(self, session_id: str, revoked_at: datetime) -> bool: ...
+
+    @abstractmethod
+    def revoke_all_user_sessions(self, user_id: str, revoked_at: datetime) -> int: ...
+
+    @abstractmethod
+    def rotate_session(
+        self,
+        old_session_id: str,
+        new_session: SessionRecord,
+        revoked_at: datetime,
+    ) -> SessionRecord: ...
+
+    @abstractmethod
+    def clear_sessions(self) -> None: ...
+
+    # --- Resource owners (Issue #14) ---
+    @abstractmethod
+    def set_resource_owner(
+        self,
+        resource_type: str,
+        resource_id: str,
+        owner_user_id: str,
+        owner_session_id: Optional[str] = None,
+    ) -> None: ...
+
+    @abstractmethod
+    def get_resource_owner(
+        self, resource_type: str, resource_id: str
+    ) -> Optional[str]: ...
+
+    @abstractmethod
+    def clear_resource_owners(self) -> None: ...
 
     # --- Lifecycle ---
     @abstractmethod
@@ -642,6 +726,38 @@ _SQLITE_SCHEMA_STATEMENTS = (
         updated_at TEXT NOT NULL,
         error_summary TEXT,
         entry_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id TEXT PRIMARY KEY,
+        username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+        is_active INTEGER NOT NULL,
+        record_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+        session_id TEXT PRIMARY KEY,
+        token_hash TEXT UNIQUE NOT NULL,
+        user_id TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0,
+        last_seen_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        record_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS resource_owners (
+        resource_type TEXT NOT NULL,
+        resource_id TEXT NOT NULL,
+        owner_user_id TEXT NOT NULL,
+        owner_session_id TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (resource_type, resource_id)
     )
     """,
 )
@@ -1209,16 +1325,31 @@ class SQLiteStateStore(StateStore):
                     ) from exc
                 raise
 
-    def list_audit_records(self, limit: int = 100) -> List[AuditRecord]:
+    def list_audit_records(
+        self, limit: int = 100, owner_user_id: Optional[str] = None
+    ) -> List[AuditRecord]:
         if limit <= 0:
             return []
         with self._lock:
             conn = self._ensure_connection()
+            if owner_user_id is None:
+                rows = conn.execute(
+                    "SELECT record_json FROM audit_records ORDER BY seq DESC LIMIT ?",
+                    (int(limit),),
+                ).fetchall()
+                return [AuditRecord.model_validate_json(row["record_json"]) for row in rows]
             rows = conn.execute(
-                "SELECT record_json FROM audit_records ORDER BY seq DESC LIMIT ?",
-                (int(limit),),
+                "SELECT record_json FROM audit_records ORDER BY seq DESC"
             ).fetchall()
-        return [AuditRecord.model_validate_json(row["record_json"]) for row in rows]
+        matched: List[AuditRecord] = []
+        target = int(limit)
+        for row in rows:
+            rec = AuditRecord.model_validate_json(row["record_json"])
+            if rec.owner_user_id == owner_user_id:
+                matched.append(rec)
+                if len(matched) >= target:
+                    break
+        return matched
 
     def clear_audit_records(self) -> None:
         with self._write_tx() as conn:
@@ -1361,6 +1492,310 @@ class SQLiteStateStore(StateStore):
                 (int(limit),),
             ).fetchall()
         return [OutboxEntry.model_validate_json(row["entry_json"]) for row in rows]
+
+    # --- Users (Issue #14) ---
+    def create_user(self, user: UserRecord) -> None:
+        norm_username = user.username.strip().lower()
+        if not norm_username:
+            raise ValueError("Username must be non-empty.")
+        normalized = user.model_copy(update={"username": norm_username})
+        with self._write_tx() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, is_active, record_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        normalized.user_id,
+                        normalized.username,
+                        1 if normalized.is_active else 0,
+                        normalized.model_dump_json(),
+                        normalized.created_at.isoformat(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"User already exists (user_id={normalized.user_id!r} or username={normalized.username!r})."
+                ) from exc
+
+    def get_user_by_username(self, username: str) -> Optional[UserRecord]:
+        norm_username = username.strip().lower()
+        if not norm_username:
+            return None
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT record_json FROM users WHERE username = ?",
+                (norm_username,),
+            ).fetchone()
+        if row is None:
+            return None
+        return UserRecord.model_validate_json(row["record_json"])
+
+    def get_user_by_id(self, user_id: str) -> Optional[UserRecord]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT record_json FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return UserRecord.model_validate_json(row["record_json"])
+
+    def clear_users(self) -> None:
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM users")
+
+    # --- Sessions (Issue #14) ---
+    def _insert_session_row(self, conn: sqlite3.Connection, session: SessionRecord) -> None:
+        try:
+            conn.execute(
+                """
+                INSERT INTO auth_sessions (
+                    session_id, token_hash, user_id, revoked,
+                    last_seen_at, expires_at, revoked_at, record_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session.session_id,
+                    session.token_hash,
+                    session.user_id,
+                    1 if session.revoked else 0,
+                    session.last_seen_at.isoformat(),
+                    session.expires_at.isoformat(),
+                    session.revoked_at.isoformat() if session.revoked_at else None,
+                    session.model_dump_json(),
+                    session.created_at.isoformat(),
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(
+                f"Session already exists (session_id={session.session_id!r} or duplicate token_hash)."
+            ) from exc
+
+    def create_session(self, session: SessionRecord) -> None:
+        with self._write_tx() as conn:
+            self._insert_session_row(conn, session)
+
+    def get_session_by_token_hash(self, token_hash: str) -> Optional[SessionRecord]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT record_json FROM auth_sessions WHERE token_hash = ?",
+                (token_hash,),
+            ).fetchone()
+        if row is None:
+            return None
+        return SessionRecord.model_validate_json(row["record_json"])
+
+    def get_session_by_id(self, session_id: str) -> Optional[SessionRecord]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT record_json FROM auth_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return SessionRecord.model_validate_json(row["record_json"])
+
+    def touch_session(self, session_id: str, last_seen_at: datetime) -> bool:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM auth_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            existing = SessionRecord.model_validate_json(row["record_json"])
+            if existing.revoked:
+                return False
+            updated = existing.model_copy(update={"last_seen_at": last_seen_at})
+            conn.execute(
+                """
+                UPDATE auth_sessions
+                SET last_seen_at = ?, record_json = ?
+                WHERE session_id = ? AND revoked = 0
+                """,
+                (
+                    updated.last_seen_at.isoformat(),
+                    updated.model_dump_json(),
+                    session_id,
+                ),
+            )
+            return True
+
+    def revoke_session(self, session_id: str, revoked_at: datetime) -> bool:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM auth_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            existing = SessionRecord.model_validate_json(row["record_json"])
+            if existing.revoked:
+                return False
+            updated = existing.model_copy(
+                update={"revoked": True, "revoked_at": revoked_at}
+            )
+            conn.execute(
+                """
+                UPDATE auth_sessions
+                SET revoked = 1, revoked_at = ?, record_json = ?
+                WHERE session_id = ? AND revoked = 0
+                """,
+                (
+                    revoked_at.isoformat(),
+                    updated.model_dump_json(),
+                    session_id,
+                ),
+            )
+            return True
+
+    def revoke_all_user_sessions(self, user_id: str, revoked_at: datetime) -> int:
+        revoked_iso = revoked_at.isoformat()
+        with self._write_tx() as conn:
+            user_row = conn.execute(
+                "SELECT record_json FROM users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if user_row is not None:
+                existing_user = UserRecord.model_validate_json(user_row["record_json"])
+                bumped_user = existing_user.model_copy(
+                    update={"session_version": existing_user.session_version + 1}
+                )
+                conn.execute(
+                    "UPDATE users SET record_json = ? WHERE user_id = ?",
+                    (bumped_user.model_dump_json(), user_id),
+                )
+
+            rows = conn.execute(
+                "SELECT session_id, record_json FROM auth_sessions WHERE user_id = ? AND revoked = 0",
+                (user_id,),
+            ).fetchall()
+            count = 0
+            for row in rows:
+                existing = SessionRecord.model_validate_json(row["record_json"])
+                if existing.revoked:
+                    continue
+                updated = existing.model_copy(
+                    update={"revoked": True, "revoked_at": revoked_at}
+                )
+                cursor = conn.execute(
+                    """
+                    UPDATE auth_sessions
+                    SET revoked = 1, revoked_at = ?, record_json = ?
+                    WHERE session_id = ? AND revoked = 0
+                    """,
+                    (revoked_iso, updated.model_dump_json(), row["session_id"]),
+                )
+                count += cursor.rowcount
+            return count
+
+    def rotate_session(
+        self,
+        old_session_id: str,
+        new_session: SessionRecord,
+        revoked_at: datetime,
+    ) -> SessionRecord:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM auth_sessions WHERE session_id = ?",
+                (old_session_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Old session not found: {old_session_id}")
+            old = SessionRecord.model_validate_json(row["record_json"])
+            if old.revoked:
+                raise ValueError(f"Old session already revoked: {old_session_id}")
+            user_row = conn.execute(
+                "SELECT record_json FROM users WHERE user_id = ?",
+                (old.user_id,),
+            ).fetchone()
+            if user_row is not None:
+                user = UserRecord.model_validate_json(user_row["record_json"])
+                if old.session_version != user.session_version:
+                    raise ValueError(f"Old session already revoked: {old_session_id}")
+            if new_session.session_version != old.session_version:
+                raise ValueError("Rotated session must preserve session_version.")
+            revoked_old = old.model_copy(
+                update={"revoked": True, "revoked_at": revoked_at}
+            )
+            conn.execute(
+                """
+                UPDATE auth_sessions
+                SET revoked = 1, revoked_at = ?, record_json = ?
+                WHERE session_id = ? AND revoked = 0
+                """,
+                (
+                    revoked_at.isoformat(),
+                    revoked_old.model_dump_json(),
+                    old_session_id,
+                ),
+            )
+            self._insert_session_row(conn, new_session)
+            return new_session
+
+    def clear_sessions(self) -> None:
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM auth_sessions")
+
+    # --- Resource owners (Issue #14) ---
+    def set_resource_owner(
+        self,
+        resource_type: str,
+        resource_id: str,
+        owner_user_id: str,
+        owner_session_id: Optional[str] = None,
+    ) -> None:
+        now = _utc_now().isoformat()
+        with self._write_tx() as conn:
+            row = conn.execute(
+                """
+                SELECT owner_user_id FROM resource_owners
+                WHERE resource_type = ? AND resource_id = ?
+                """,
+                (resource_type, resource_id),
+            ).fetchone()
+            if row is not None:
+                if row["owner_user_id"] != owner_user_id:
+                    raise ValueError(
+                        f"Resource ({resource_type}, {resource_id}) is already owned by a different user."
+                    )
+                return
+            conn.execute(
+                """
+                INSERT INTO resource_owners (
+                    resource_type, resource_id, owner_user_id, owner_session_id, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (resource_type, resource_id, owner_user_id, owner_session_id, now),
+            )
+
+    def get_resource_owner(
+        self, resource_type: str, resource_id: str
+    ) -> Optional[str]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                """
+                SELECT owner_user_id FROM resource_owners
+                WHERE resource_type = ? AND resource_id = ?
+                """,
+                (resource_type, resource_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["owner_user_id"])
+
+    def clear_resource_owners(self) -> None:
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM resource_owners")
 
     def close(self) -> None:
         with self._lock:
@@ -1800,17 +2235,22 @@ class FirestoreStateStore(StateStore):
 
         self._run_transaction(_append)
 
-    def list_audit_records(self, limit: int = 100) -> List[AuditRecord]:
+    def list_audit_records(
+        self, limit: int = 100, owner_user_id: Optional[str] = None
+    ) -> List[AuditRecord]:
         if limit <= 0:
             return []
         items: List[Tuple[int, str, AuditRecord]] = []
         for snap in self._col("audit_records").stream():
             data = snap.to_dict() or {}
+            rec = AuditRecord.model_validate_json(data["record_json"])
+            if owner_user_id is not None and rec.owner_user_id != owner_user_id:
+                continue
             items.append(
                 (
                     int(data.get("order_ns", 0)),
                     data.get("timestamp", ""),
-                    AuditRecord.model_validate_json(data["record_json"]),
+                    rec,
                 )
             )
         items.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
@@ -1950,6 +2390,297 @@ class FirestoreStateStore(StateStore):
             )
         items.sort(key=lambda triple: (triple[0], triple[1]), reverse=True)
         return [entry for _, _, entry in items[: int(limit)]]
+
+    @staticmethod
+    def _hash_doc_key(value: str) -> str:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _session_doc_payload(session: SessionRecord) -> Dict[str, Any]:
+        return {
+            "session_id": session.session_id,
+            "token_hash": session.token_hash,
+            "user_id": session.user_id,
+            "revoked": session.revoked,
+            "last_seen_at": session.last_seen_at.isoformat(),
+            "expires_at": session.expires_at.isoformat(),
+            "revoked_at": session.revoked_at.isoformat() if session.revoked_at else None,
+            "record_json": session.model_dump_json(),
+            "created_at": session.created_at.isoformat(),
+        }
+
+    # --- Users (Issue #14) ---
+    def create_user(self, user: UserRecord) -> None:
+        norm_username = user.username.strip().lower()
+        if not norm_username:
+            raise ValueError("Username must be non-empty.")
+        normalized = user.model_copy(update={"username": norm_username})
+        user_ref = self._doc("users", normalized.user_id)
+        idx_ref = self._doc("users_by_username", self._hash_doc_key(norm_username))
+        payload = {
+            "user_id": normalized.user_id,
+            "username": normalized.username,
+            "is_active": normalized.is_active,
+            "record_json": normalized.model_dump_json(),
+            "created_at": normalized.created_at.isoformat(),
+        }
+
+        def _create(transaction: Any) -> None:
+            existing_user = _txn_get_snapshot(transaction, user_ref)
+            existing_idx = _txn_get_snapshot(transaction, idx_ref)
+            if (existing_user is not None and existing_user.exists) or (
+                existing_idx is not None and existing_idx.exists
+            ):
+                raise ValueError(
+                    f"User already exists (user_id={normalized.user_id!r} or username={normalized.username!r})."
+                )
+            transaction.set(user_ref, payload)
+            transaction.set(idx_ref, {"user_id": normalized.user_id})
+
+        self._run_transaction(_create)
+
+    def get_user_by_username(self, username: str) -> Optional[UserRecord]:
+        norm_username = username.strip().lower()
+        if not norm_username:
+            return None
+        idx_snap = self._doc("users_by_username", self._hash_doc_key(norm_username)).get()
+        if not idx_snap.exists:
+            return None
+        idx_data = idx_snap.to_dict() or {}
+        user_id = idx_data.get("user_id")
+        if not user_id:
+            return None
+        return self.get_user_by_id(user_id)
+
+    def get_user_by_id(self, user_id: str) -> Optional[UserRecord]:
+        snap = self._doc("users", user_id).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        return UserRecord.model_validate_json(data["record_json"])
+
+    def clear_users(self) -> None:
+        self._clear_collection("users")
+        self._clear_collection("users_by_username")
+
+    # --- Sessions (Issue #14) ---
+    def create_session(self, session: SessionRecord) -> None:
+        sess_ref = self._doc("auth_sessions", session.session_id)
+        tok_ref = self._doc("auth_sessions_by_token_hash", session.token_hash)
+        payload = self._session_doc_payload(session)
+
+        def _create(transaction: Any) -> None:
+            existing_sess = _txn_get_snapshot(transaction, sess_ref)
+            existing_tok = _txn_get_snapshot(transaction, tok_ref)
+            if (existing_sess is not None and existing_sess.exists) or (
+                existing_tok is not None and existing_tok.exists
+            ):
+                raise ValueError(
+                    f"Session already exists (session_id={session.session_id!r} or duplicate token_hash)."
+                )
+            transaction.set(sess_ref, payload)
+            transaction.set(tok_ref, {"session_id": session.session_id})
+
+        self._run_transaction(_create)
+
+    def get_session_by_token_hash(self, token_hash: str) -> Optional[SessionRecord]:
+        tok_snap = self._doc("auth_sessions_by_token_hash", token_hash).get()
+        if not tok_snap.exists:
+            return None
+        tok_data = tok_snap.to_dict() or {}
+        session_id = tok_data.get("session_id")
+        if not session_id:
+            return None
+        return self.get_session_by_id(session_id)
+
+    def get_session_by_id(self, session_id: str) -> Optional[SessionRecord]:
+        snap = self._doc("auth_sessions", session_id).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        return SessionRecord.model_validate_json(data["record_json"])
+
+    def touch_session(self, session_id: str, last_seen_at: datetime) -> bool:
+        ref = self._doc("auth_sessions", session_id)
+
+        def _touch(transaction: Any) -> bool:
+            snap = _txn_get_snapshot(transaction, ref)
+            if snap is None or not snap.exists:
+                return False
+            data = snap.to_dict() or {}
+            existing = SessionRecord.model_validate_json(data["record_json"])
+            if existing.revoked:
+                return False
+            updated = existing.model_copy(update={"last_seen_at": last_seen_at})
+            transaction.update(
+                ref,
+                {
+                    "last_seen_at": updated.last_seen_at.isoformat(),
+                    "record_json": updated.model_dump_json(),
+                },
+            )
+            return True
+
+        return self._run_transaction(_touch)
+
+    def revoke_session(self, session_id: str, revoked_at: datetime) -> bool:
+        ref = self._doc("auth_sessions", session_id)
+
+        def _revoke(transaction: Any) -> bool:
+            snap = _txn_get_snapshot(transaction, ref)
+            if snap is None or not snap.exists:
+                return False
+            data = snap.to_dict() or {}
+            existing = SessionRecord.model_validate_json(data["record_json"])
+            if existing.revoked:
+                return False
+            updated = existing.model_copy(
+                update={"revoked": True, "revoked_at": revoked_at}
+            )
+            transaction.update(
+                ref,
+                {
+                    "revoked": True,
+                    "revoked_at": revoked_at.isoformat(),
+                    "record_json": updated.model_dump_json(),
+                },
+            )
+            return True
+
+        return self._run_transaction(_revoke)
+
+    def revoke_all_user_sessions(self, user_id: str, revoked_at: datetime) -> int:
+        """Atomically invalidate all sessions for user_id by bumping session_version.
+
+        O(1) single-document Firestore transaction: eliminates both the
+        pre-transaction scan TOCTOU race and Firestore's 500-write txn limit.
+        Returns 1 when the user's session epoch is incremented (0 if user missing).
+        """
+        _ = revoked_at
+        user_ref = self._doc("users", user_id)
+
+        def _revoke_all(transaction: Any) -> int:
+            snap = _txn_get_snapshot(transaction, user_ref)
+            if snap is None or not snap.exists:
+                return 0
+            data = snap.to_dict() or {}
+            existing_user = UserRecord.model_validate_json(data["record_json"])
+            bumped_user = existing_user.model_copy(
+                update={"session_version": existing_user.session_version + 1}
+            )
+            transaction.update(
+                user_ref,
+                {"record_json": bumped_user.model_dump_json()},
+            )
+            return 1
+
+        return self._run_transaction(_revoke_all)
+
+    def rotate_session(
+        self,
+        old_session_id: str,
+        new_session: SessionRecord,
+        revoked_at: datetime,
+    ) -> SessionRecord:
+        old_ref = self._doc("auth_sessions", old_session_id)
+        new_ref = self._doc("auth_sessions", new_session.session_id)
+        new_tok_ref = self._doc("auth_sessions_by_token_hash", new_session.token_hash)
+        new_payload = self._session_doc_payload(new_session)
+        revoked_iso = revoked_at.isoformat()
+
+        def _rotate(transaction: Any) -> SessionRecord:
+            old_snap = _txn_get_snapshot(transaction, old_ref)
+            new_snap = _txn_get_snapshot(transaction, new_ref)
+            new_tok_snap = _txn_get_snapshot(transaction, new_tok_ref)
+            if old_snap is None or not old_snap.exists:
+                raise ValueError(f"Old session not found: {old_session_id}")
+            old_data = old_snap.to_dict() or {}
+            old = SessionRecord.model_validate_json(old_data["record_json"])
+            if old.revoked:
+                raise ValueError(f"Old session already revoked: {old_session_id}")
+            user_ref = self._doc("users", old.user_id)
+            user_snap = _txn_get_snapshot(transaction, user_ref)
+            if user_snap is not None and user_snap.exists:
+                user_data = user_snap.to_dict() or {}
+                user = UserRecord.model_validate_json(user_data["record_json"])
+                if old.session_version != user.session_version:
+                    raise ValueError(f"Old session already revoked: {old_session_id}")
+            if new_session.session_version != old.session_version:
+                raise ValueError("Rotated session must preserve session_version.")
+            if (new_snap is not None and new_snap.exists) or (
+                new_tok_snap is not None and new_tok_snap.exists
+            ):
+                raise ValueError(
+                    f"Session already exists (session_id={new_session.session_id!r} or duplicate token_hash)."
+                )
+            revoked_old = old.model_copy(
+                update={"revoked": True, "revoked_at": revoked_at}
+            )
+            transaction.update(
+                old_ref,
+                {
+                    "revoked": True,
+                    "revoked_at": revoked_iso,
+                    "record_json": revoked_old.model_dump_json(),
+                },
+            )
+            transaction.set(new_ref, new_payload)
+            transaction.set(new_tok_ref, {"session_id": new_session.session_id})
+            return new_session
+
+        return self._run_transaction(_rotate)
+
+    def clear_sessions(self) -> None:
+        self._clear_collection("auth_sessions")
+        self._clear_collection("auth_sessions_by_token_hash")
+
+    # --- Resource owners (Issue #14) ---
+    def set_resource_owner(
+        self,
+        resource_type: str,
+        resource_id: str,
+        owner_user_id: str,
+        owner_session_id: Optional[str] = None,
+    ) -> None:
+        key = self._hash_doc_key(f"{resource_type}\x00{resource_id}")
+        ref = self._doc("resource_owners", key)
+        now_iso = _utc_now().isoformat()
+
+        def _set_owner(transaction: Any) -> None:
+            snap = _txn_get_snapshot(transaction, ref)
+            if snap is not None and snap.exists:
+                data = snap.to_dict() or {}
+                if data.get("owner_user_id") != owner_user_id:
+                    raise ValueError(
+                        f"Resource ({resource_type}, {resource_id}) is already owned by a different user."
+                    )
+                return
+            transaction.set(
+                ref,
+                {
+                    "resource_type": resource_type,
+                    "resource_id": resource_id,
+                    "owner_user_id": owner_user_id,
+                    "owner_session_id": owner_session_id,
+                    "created_at": now_iso,
+                },
+            )
+
+        self._run_transaction(_set_owner)
+
+    def get_resource_owner(
+        self, resource_type: str, resource_id: str
+    ) -> Optional[str]:
+        key = self._hash_doc_key(f"{resource_type}\x00{resource_id}")
+        snap = self._doc("resource_owners", key).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        owner = data.get("owner_user_id")
+        return str(owner) if owner is not None else None
+
+    def clear_resource_owners(self) -> None:
+        self._clear_collection("resource_owners")
 
     def close(self) -> None:
         return None
