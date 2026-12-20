@@ -1,5 +1,6 @@
 """Configuration management for AgentShield."""
 
+import math
 import os
 from dataclasses import dataclass
 from typing import Optional, Tuple
@@ -99,6 +100,11 @@ class Config:
     auth_dev_demo_login: bool = False
     auth_allowed_origins: Tuple[str, ...] = ()
 
+    # Conversational agent orchestrator (Issue #15)
+    orchestrator_max_steps: int = 5
+    gemini_timeout_seconds: float = 25.0
+    gemini_max_retries: int = 2
+
     def __post_init__(self) -> None:
         _validate_cookie_name(self.session_cookie_name)
         if self.session_absolute_ttl_seconds <= 0:
@@ -116,6 +122,32 @@ class Config:
             )
         normalized = tuple(_normalize_origin(o) for o in self.auth_allowed_origins)
         object.__setattr__(self, "auth_allowed_origins", normalized)
+
+        if (
+            isinstance(self.orchestrator_max_steps, bool)
+            or not isinstance(self.orchestrator_max_steps, int)
+            or not (1 <= self.orchestrator_max_steps <= 20)
+        ):
+            raise ValueError(
+                "AGENTSHIELD_ORCHESTRATOR_MAX_STEPS must be an integer between 1 and 20."
+            )
+        if (
+            isinstance(self.gemini_timeout_seconds, bool)
+            or not isinstance(self.gemini_timeout_seconds, (int, float))
+            or not math.isfinite(self.gemini_timeout_seconds)
+            or self.gemini_timeout_seconds <= 0
+        ):
+            raise ValueError(
+                "AGENTSHIELD_GEMINI_TIMEOUT_SECONDS must be a finite number > 0."
+            )
+        if (
+            isinstance(self.gemini_max_retries, bool)
+            or not isinstance(self.gemini_max_retries, int)
+            or not (0 <= self.gemini_max_retries <= 5)
+        ):
+            raise ValueError(
+                "AGENTSHIELD_GEMINI_MAX_RETRIES must be an integer between 0 and 5."
+            )
 
 
 def load_config() -> Config:
@@ -154,10 +186,37 @@ def load_config() -> Config:
         os.environ.get("AGENTSHIELD_ALLOWED_ORIGINS")
     )
 
+    try:
+        orchestrator_max_steps = int(
+            os.environ.get("AGENTSHIELD_ORCHESTRATOR_MAX_STEPS", "5")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_ORCHESTRATOR_MAX_STEPS must be an integer between 1 and 20."
+        ) from exc
+
+    try:
+        gemini_timeout_seconds = float(
+            os.environ.get("AGENTSHIELD_GEMINI_TIMEOUT_SECONDS", "25.0")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_GEMINI_TIMEOUT_SECONDS must be a finite number > 0."
+        ) from exc
+
+    try:
+        gemini_max_retries = int(
+            os.environ.get("AGENTSHIELD_GEMINI_MAX_RETRIES", "2")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_GEMINI_MAX_RETRIES must be an integer between 0 and 5."
+        ) from exc
+
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY"),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"),
-        gemini_store_interactions=os.environ.get("GEMINI_STORE_INTERACTIONS", "false").lower() == "true",
+        gemini_store_interactions=_parse_bool_env("GEMINI_STORE_INTERACTIONS", False),
         audit_log_path=os.environ.get("AGENTSHIELD_AUDIT_LOG", "audit_logs/audit.jsonl"),
         state_store_backend=state_store_backend,
         sqlite_path=os.environ.get("AGENTSHIELD_SQLITE_PATH", "audit_logs/agentshield.db"),
@@ -172,6 +231,9 @@ def load_config() -> Config:
         session_idle_timeout_seconds=session_idle_timeout_seconds,
         auth_dev_demo_login=auth_dev_demo_login,
         auth_allowed_origins=auth_allowed_origins,
+        orchestrator_max_steps=orchestrator_max_steps,
+        gemini_timeout_seconds=gemini_timeout_seconds,
+        gemini_max_retries=gemini_max_retries,
     )
 
 

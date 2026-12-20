@@ -45,6 +45,7 @@ def isolated_global_state(tmp_path, monkeypatch):
     default_state_store.clear_users()
     default_state_store.clear_sessions()
     default_state_store.clear_resource_owners()
+    default_state_store.clear_chat_state()
     tools._clear_registry()
 
     yield
@@ -55,6 +56,7 @@ def isolated_global_state(tmp_path, monkeypatch):
     default_state_store.clear_users()
     default_state_store.clear_sessions()
     default_state_store.clear_resource_owners()
+    default_state_store.clear_chat_state()
 
 
 @pytest.fixture
