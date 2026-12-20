@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-18 (PR `#28`) — Safe Email Drafting & Approval-Gated Idempotent Sending
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#28` squash-merged to `main` @ `7643c17bf5e8573d60155c5416fcff94bdaa8e71`; feature branch deleted remotely and locally)
+- **Swarm Workers:** `email-impl` (pure-stdlib `email_tool.py`, `email_drafts` SQLite+Firestore persistence, guarded `draft_email`/`send_email`, Draft API & UI wiring, review & pytest bug fixes), `email-tests` (37 test functions in `tests/test_email_safety.py`, `conftest.py`, `test_storage_persistence.py`, `test_workspace_ui.py`), `email-reviewer` (read-only audit `#141` & re-verifications `#146`, `#154`, `#158`).
+- **Changed Files (19):** `.env.example`, `src/agentshield/{email_tool,agent_adapter,app,authorization,config,models,orchestrator,policy,risk,storage,tools}.py`, `src/agentshield/static/{index.html,styles.css,app.js}`, `tests/{conftest,test_email_safety,test_storage_persistence,test_workspace_ui}.py`.
+- **Verification:** `node --check src/agentshield/static/app.js` passed (exit 0); secret scan clean (`0` real secrets). Targeted WSL pytest (`tests/test_email_safety.py tests/test_storage_persistence.py tests/test_workspace_ui.py tests/test_policy_risk.py tests/test_authorization.py`): **`274 passed, 5 warnings in 9.18s`**. Full WSL `.venv/bin/pytest -v --tb=short` on PR branch: **`729 passed, 3 skipped, 5 warnings in 53.96s`**. Post-merge full WSL pytest on `main` (`7643c17`): **`729 passed, 3 skipped, 5 warnings in 60.29s`** (`3 skipped` = opt-in live Gemini smoke tests; `0 failed`).
+- **Security Review (`email-reviewer`, #141 → #146 / #154 / #158):** Initial: 0 Critical, 2 High (`H1` silent taint laundering on `request-send`, `H2` caller-trusted `target_resource` for `send_email`), 3 Medium (`M1` honest `DELIVERY_UNKNOWN` copy, `M2` bind-failure rollback, `M3` write-once `proposal_digest`), 7 Low (`L1`–`L7`). Plus 2 real bugs caught by WSL pytest: `config.py:353,365` (`.strip()` before control-char check) and `tools.py:381` (creation digest colliding with `M3`). All fixed & independently re-verified (**APPROVED — 0 Critical / 0 High / 0 Medium remaining**).
+- **Remaining Limitations:** Default `SandboxEmailAdapter` is simulated (zero real emails sent); live SMTP requires env/Secret Manager config & owner approval (`#21`); Gmail OAuth deferred past Release 1 (`ADR-013`); real Firestore emulator/SDK concurrency testing outstanding; live Gemini mode unverified (`GEMINI_API_KEY` unset; Issue `#4` open).
+- **Next Issue:** **`#20`** (`test/issue-20-prod-security-audit`, execution order 8 of 9) — independent adversarial security review & production regression suite across `#13`–`#19`.
+
+---
+
 ## ISSUE-19 (PR `#27`) — Light Minimal Conversational AgentShield Workspace UI
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#27` squash-merged to `main` @ `f4637df3ba20b6e52994235b8bd614079004a8a9`; feature branch deleted remotely and locally)

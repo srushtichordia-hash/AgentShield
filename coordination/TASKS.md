@@ -1,13 +1,13 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Production-Oriented Swarm Execution — `main` @ `f4637df` (PRs `#11`, `#12`, `#22`, `#23`, `#24`, `#25`, `#26`, and **`#27`** merged; **632 passed, 3 skipped, 0 failed**). Issues `#13`–`#17` and `#19` are `CLOSED`; next eligible issue is **`#18`** (order 7 of 9).
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Production-Oriented Swarm Execution — `main` @ `7643c17` (PRs `#11`, `#12`, `#22`, `#23`, `#24`, `#25`, `#26`, `#27`, and **`#28`** merged; **729 passed, 3 skipped, 0 failed**). Issues `#13`–`#19` are `CLOSED`; next eligible issue is **`#20`** (order 8 of 9).
 
 ## Branch Topology
 
 | Branch | Commit SHA | Worktree | Pushed? |
 |---|---|---|---|
-| `main` | `f4637df` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22`, `#23`, `#24`, `#25`, `#26`, `#27` merged) |
+| `main` | `7643c17` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22`, `#23`, `#24`, `#25`, `#26`, `#27`, `#28` merged) |
 | `feat/impl-001-core-gateway` | `9f3ea77` | *(merged history)* | Yes |
 | `test/review-001-security-suite` | `aa13290` | `C:\Users\srush\Desktop\AgentShield-review-001` | Yes |
 | `integrate/mvp-release` | `c63ac02` | *(merged history)* | Yes |
@@ -48,8 +48,8 @@
 | **4** | `#16` | `P2` | Secure file upload, private GCS storage & untrusted document tool | `feature/issue-16-file-upload-tool` *(deleted post-merge)* | Swarm (`files-impl`, `files-tests`, `files-reviewer`) | `#13`, `#14`, `#15` | `CLOSED` (PR `#25` @ `ac4cb44`, **446 passed, 3 skipped, 0 failed**) |
 | **5** | `#17` | `P2` | SSRF-hardened controlled website retrieval tool (`fetch_webpage`) | `feature/issue-17-ssrf-web-tool` *(deleted post-merge)* | Swarm (`web-impl`, `web-tests`, `web-reviewer`) | `#13`, `#15` | `CLOSED` (PR `#26` @ `64695e0`, **582 passed, 3 skipped, 0 failed**) |
 | **6** | `#19` | `P3` | Conversational AgentShield workspace UI (chat, upload, inline approvals) | `feature/issue-19-chat-workspace-ui` *(deleted post-merge)* | Swarm (`ui-impl`, `ui-tests`, `ui-reviewer`) | `#15`, `#16`, `#17` | `CLOSED` (PR `#27` @ `f4637df`, **632 passed, 3 skipped, 0 failed**) |
-| **7** | `#18` | `P2` | Safe email drafting (`draft_email`) & approval-gated idempotent sending | `feature/issue-18-safe-email-tool` | Swarm (next) | `#13`, `#14`, `#15` | `READY` |
-| **8** | `#20` | `P3` | Independent OpenCode adversarial security review & regression suite | `test/prod-security-audit` | OpenCode | `#13`–`#19` | `BACKLOG` |
+| **7** | `#18` | `P2` | Safe email drafting (`draft_email`) & approval-gated idempotent sending | `feature/issue-18-safe-email-tool` *(deleted post-merge)* | Swarm (`email-impl`, `email-tests`, `email-reviewer`) | `#13`, `#14`, `#15` | `CLOSED` (PR `#28` @ `7643c17`, **729 passed, 3 skipped, 0 failed**) |
+| **8** | `#20` | `P3` | Independent OpenCode adversarial security review & regression suite | `test/issue-20-prod-security-audit` | Swarm / OpenCode (next) | `#13`–`#19` | `READY` |
 | **9** | `#21` | `P3` | Google Cloud Run deployment (Secret Manager, Firestore, private GCS) | `feature/cloud-run-deploy` | Antigravity + Owner gate | `#20`, `#4`, `gcloud`, approval | `BLOCKED (prereqs/approval)` |
 
 ### Next Branch Plan — Issue `#13` (`feature/persistent-state-store`)

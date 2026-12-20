@@ -129,7 +129,7 @@
   - Always register fetched output as `SourceType.WEB_PAGE` → `TrustLevel.UNTRUSTED_EXTERNAL` + `content_sha256`.
 
 ## ADR-013: Tiered Email Safety (Drafting First, Approval-Gated Idempotent Sending)
-- **Status:** APPROVED (`#18`)
+- **Status:** IMPLEMENTED (`#18`, PR `#28` squash-merged to `main` @ `7643c17`)
 - **Decision:**
   - Prioritize safe persisted in-app **`draft_email`** (zero external network traffic).
   - Gate **`send_email`** behind explicit digest-bound human approval, recipient allowlist support, CRLF header-injection sanitization, and `#13`'s outbox/idempotency ledger to prevent duplicate sends.
