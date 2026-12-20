@@ -121,7 +121,7 @@
   - Always register extracted content as `SourceType.DOCUMENT` → `TrustLevel.UNTRUSTED_EXTERNAL` + `content_sha256`.
 
 ## ADR-012: SSRF-Hardened Controlled Website Retrieval
-- **Status:** APPROVED (`#17`)
+- **Status:** IMPLEMENTED (`#17`, PR `#26` squash-merged to `main` @ `64695e0`)
 - **Decision:**
   - Guarded `fetch_webpage` tool: `https://` only, reject userinfo and non-standard ports, explicitly block `localhost`, `*.local`, and `metadata.google.internal`.
   - Resolve DNS and validate **every** IPv4/IPv6 address (blocking loopback, RFC1918, link-local/`169.254.169.254`, CGNAT, multicast, reserved, and IPv4-mapped IPv6 bypasses).

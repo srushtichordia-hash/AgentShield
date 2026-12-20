@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-17 (PR `#26`) — SSRF-Hardened Controlled Website Retrieval (`fetch_webpage`)
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#26` squash-merged to `main` @ `64695e0d1934f2e62130a7ac47581c66e4a63ab4`; feature branch deleted remotely and locally)
+- **Swarm Workers:** `web-impl` (pure-stdlib `web_tool.py`, tool/policy/risk/orchestrator wiring & fixes), `web-tests` (42+ offline SSRF/pinning/redirect/E2E tests), `web-reviewer` (read-only audit & re-verification).
+- **Changed Files (10):** `.env.example`, `src/agentshield/{agent_adapter,authorization,config,orchestrator,policy,risk,tools,web_tool}.py`, `tests/test_web_ssrf.py`.
+- **Verification:** Full WSL `.venv/bin/pytest -v --tb=short` on PR branch: **`582 passed, 3 skipped, 5 warnings in 45.88s`**. Post-merge full WSL pytest on `main` (`64695e0`): **`582 passed, 3 skipped, 5 warnings in 48.09s`** (0 failed; `3 skipped` = opt-in live Gemini smoke tests).
+- **Security Review (`web-reviewer`):** Initial: 0 Critical, 0 High, 3 Medium (`M-1`–`M-3`), 6 Low. Fixed & re-verified (**ALL 7 PASS**): `M-1` (stack-based HTML skip parser + expanded skip tags), `M-2` (total wall-clock deadline), `M-3` (strict ASCII `Content-Length` + duplicate rejection), `L-1` (IDNA normalization in `redact_url_origin`), `L-2` (reject non-`identity` `Content-Encoding`), `L-3` (reject C1 controls), `L-4` (post-IDNA IP/colon re-check). Final verdict: **0 Critical / 0 High / 0 Medium remaining; 0 regressions**.
+- **Non-Blocking Notes:** `L-5` (deterministic `WebFetchError` mapped to `DELIVERY_UNKNOWN`), `L-6` (large finite float config / direct override bounds).
+- **Next Issue:** **`#19`** (`feature/issue-19-chat-workspace-ui`, execution order 6 of 9) — conversational AgentShield workspace UI.
+
+---
+
 ## ISSUE-16 (PR `#25`) — Secure File Upload, Private Local/GCS Storage & Untrusted Document Tools
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#25` squash-merged to `main` @ `ac4cb4430fa029dfe5eddfb092fc1f9c896a0369`; feature branch deleted remotely and locally)
