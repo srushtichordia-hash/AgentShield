@@ -4,6 +4,17 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-21-PREP (PR `#31`) — Cloud Run Local Deployment Preparation (`Refs #21`)
+- **Date:** 2026-12-20
+- **Status:** `MERGED` (PR `#31` squash-merged to `main` @ `f7b362a13df169e6679b721fe075e07c96de9f64`; branch deleted remotely and locally). **Issue `#21` remains `OPEN`** pending read-only Cloud Shell preflight results and explicit owner approval for cloud mutations/deployment. Zero cloud mutations executed.
+- **Swarm Workers:** `deploy-impl` (GCP extras, `Dockerfile`, `.env.example`, `docs/deploy-cloud-run.md`, `config.py`, `app.py` bootstrap user + `#188` fixes), `deploy-tests` (46 offline tests in `tests/test_deployment_config.py`), `deploy-reviewer` (read-only audit `#186` → `#190` — **`APPROVED`, 0 Critical / 0 High / 0 Medium remaining**).
+- **Changed Files (7):** `.env.example`, `Dockerfile`, `docs/deploy-cloud-run.md`, `pyproject.toml`, `src/agentshield/app.py`, `src/agentshield/config.py`, `tests/test_deployment_config.py` (new).
+- **Key Changes:** Added optional `[project.optional-dependencies].gcp` (`google-cloud-firestore`, `google-cloud-storage`); updated `Dockerfile` (`pip install --no-cache-dir ".[gcp]"`, explicit `AGENTSHIELD_EMAIL_BACKEND=sandbox`, hardened defaults, non-root `USER agentshield`, read-only `/app`); added fail-closed `AGENTSHIELD_BOOTSTRAP_{USERNAME,PASSWORD,AGENT_ID,AGENT_ROLE}` config (`password` `repr=False`, `12..512` chars, non-whitespace-only, no `\x00`) and idempotent `_bootstrap_initial_user()` in `lifespan` (never overwrites existing password, fails closed on `agent_id`/`agent_role` mismatch including concurrent startup `ValueError` races); rewrote `docs/deploy-cloud-run.md` using `${PROJECT_ID}`/`${REGION}` placeholders only (Cloud Shell workflow, Phase A read-only preflight, Phase B owner-approved setup, Phase C Mock Mode deploy, honest `ADR-014` cost table, E2E checklist); added 46 offline validation tests.
+- **Verification:** Secret & real project-ID scan across all 7 files: `0` hits. Targeted WSL pytest (`tests/test_deployment_config.py`): **`46 passed in 2.03s`**. Full WSL pytest pre-merge: **`814 passed, 3 skipped, 5 warnings in 61.27s`**. Post-merge full WSL pytest on `main` (`f7b362a`): **`814 passed, 3 skipped, 5 warnings in 64.97s`** (`3 skipped` = opt-in live Gemini smoke tests; `0 failed`).
+- **Remaining Limitations:** Real GCP project access/billing/quotas/APIs/IAM/resources not inspected yet (awaiting user's read-only Cloud Shell preflight output); optional Low `#3` noted (atomic `register_agent_if_absent` on `StateStore`); live Gemini mode unverified (`GEMINI_API_KEY` unset; Issue `#4` stays `OPEN`).
+
+---
+
 ## UI-FIX-001 (PR `#30`) — Drafts Approval Buttons & Chat JSON Pretty-Print
 - **Date:** 2026-12-20
 - **Status:** `MERGED` (PR `#30` squash-merged to `main` @ `87b330352c56508a0f41cb75b02c801477ea735b`; branch deleted remotely and locally)

@@ -1,13 +1,13 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Pre-Deployment Gate — `main` @ `87b3303` (PRs `#11`, `#12`, `#22`–`#30` merged; **768 passed, 3 skipped, 0 failed**). Issues `#13`–`#20` are `CLOSED`; only **`#4`** (`GEMINI_API_KEY` unset) and **`#21`** (Cloud Run deployment — awaiting read-only Cloud Shell preflight & owner approval) remain open.
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Pre-Deployment Gate — `main` @ `f7b362a` (PRs `#11`, `#12`, `#22`–`#31` merged; **814 passed, 3 skipped, 0 failed**). Issues `#13`–`#20` are `CLOSED`; Step 3 local prep for `#21` is merged (PR `#31`, `Refs #21`), zero cloud mutations executed. Only **`#4`** (`GEMINI_API_KEY` unset) and **`#21`** (Cloud Run deployment — awaiting read-only Cloud Shell preflight & owner approval) remain open.
 
 ## Branch Topology
 
 | Branch | Commit SHA | Worktree | Pushed? |
 |---|---|---|---|
-| `main` | `95179e1` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22`, `#23`, `#24`, `#25`, `#26`, `#27`, `#28`, `#29` merged) |
+| `main` | `f7b362a` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22`–`#31` merged) |
 | `feat/impl-001-core-gateway` | `9f3ea77` | *(merged history)* | Yes |
 | `test/review-001-security-suite` | `aa13290` | `C:\Users\srush\Desktop\AgentShield-review-001` | Yes |
 | `integrate/mvp-release` | `c63ac02` | *(merged history)* | Yes |
@@ -50,7 +50,7 @@
 | **6** | `#19` | `P3` | Conversational AgentShield workspace UI (chat, upload, inline approvals) | `feature/issue-19-chat-workspace-ui` *(deleted post-merge)* | Swarm (`ui-impl`, `ui-tests`, `ui-reviewer`) | `#15`, `#16`, `#17` | `CLOSED` (PR `#27` @ `f4637df`, **632 passed, 3 skipped, 0 failed**) |
 | **7** | `#18` | `P2` | Safe email drafting (`draft_email`) & approval-gated idempotent sending | `feature/issue-18-safe-email-tool` *(deleted post-merge)* | Swarm (`email-impl`, `email-tests`, `email-reviewer`) | `#13`, `#14`, `#15` | `CLOSED` (PR `#28` @ `7643c17`, **729 passed, 3 skipped, 0 failed**) |
 | **8** | `#20` | `P3` | Independent OpenCode adversarial security review & regression suite | `test/issue-20-prod-security-audit` *(deleted post-merge)* | Swarm (`audit-reviewer`, `audit-tests`, `audit-fixer`) | `#13`–`#19` | `CLOSED` (PR `#29` @ `95179e1`, **766 passed, 3 skipped, 0 failed**) |
-| **9** | `#21` | `P3` | Google Cloud Run deployment (Secret Manager, Firestore, private GCS) | `feature/cloud-run-deploy` | Antigravity + Owner gate | `#20`, `#4`, `gcloud`, approval | `BLOCKED — awaiting owner approval gate` |
+| **9** | `#21` | `P3` | Google Cloud Run deployment (Secret Manager, Firestore, private GCS) | `feature/issue-21-cloud-run-prep` *(Step 3 prep merged via PR `#31` @ `f7b362a`, deleted)* | Swarm (`deploy-impl`, `deploy-tests`, `deploy-reviewer`) + Owner gate | `#20`, `#4`, Cloud Shell preflight, approval | `OPEN — Step 3 local prep merged (814 passed, 3 skipped, 0 failed); awaiting read-only Cloud Shell preflight & owner approval` |
 
 ### Next Branch Plan — Issue `#13` (`feature/persistent-state-store`)
 - **Base:** `main` @ `1169d92` (clean working tree)
