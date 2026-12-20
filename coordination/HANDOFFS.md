@@ -4,6 +4,16 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## UI-FIX-001 (PR `#30`) — Drafts Approval Buttons & Chat JSON Pretty-Print
+- **Date:** 2026-12-20
+- **Status:** `MERGED` (PR `#30` squash-merged to `main` @ `87b330352c56508a0f41cb75b02c801477ea735b`; branch deleted remotely and locally)
+- **Swarm Workers:** `ui-fix-impl` (fixed `app.js`/`styles.css`), `ui-fix-tests` (2 regression tests in `tests/test_workspace_ui.py`), `ui-fix-reviewer` (read-only audit `#180` — **`APPROVED`, 0 Critical / 0 High / 0 Medium**).
+- **Changed Files (3):** `src/agentshield/static/{app.js,styles.css}`, `tests/test_workspace_ui.py`.
+- **Fixes:** (1) All 4 draft handlers (`handleSaveDraft`, `handleDeleteDraft`, `handleRequestDraftSend`, `handleDraftApprovalDecision`) now clear `state.draftsBusy = false` and re-render live buttons inside `finally` (guarded by `state.authenticated`, preserving unsaved edits on `handleSaveDraft` validation errors). (2) Added pure-DOM `renderMessageContent(container, rawText)` (`textContent` only) + `.msg-json-block` / `.msg-text` CSS (`word-break: normal; overflow-wrap: break-word;`) eliminating mid-key JSON wrapping.
+- **Verification:** `node --check src/agentshield/static/app.js` exit `0`. Targeted WSL pytest: **`91 passed in 10.26s`**. Full WSL pytest pre-merge: **`768 passed, 3 skipped, 5 warnings in 60.26s`**. Post-merge full WSL pytest on `main` (`87b3303`): **`768 passed, 3 skipped, 5 warnings in 62.86s`**.
+
+---
+
 ## ISSUE-20 (PR `#29`) — Independent 8-Area Production Security Audit & Regression Suite
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#29` squash-merged to `main` @ `95179e1e6fd3aede165764c52e5bca92126c2d4e`; branch deleted remotely and locally)

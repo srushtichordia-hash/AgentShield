@@ -1,7 +1,7 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Pre-Deployment Gate — `main` @ `95179e1` (PRs `#11`, `#12`, `#22`, `#23`, `#24`, `#25`, `#26`, `#27`, `#28`, and **`#29`** merged; **766 passed, 3 skipped, 0 failed**). Issues `#13`–`#20` are `CLOSED`; only **`#4`** (`GEMINI_API_KEY` unset) and **`#21`** (Cloud Run deployment — awaiting explicit owner approval gate) remain open.
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Pre-Deployment Gate — `main` @ `87b3303` (PRs `#11`, `#12`, `#22`–`#30` merged; **768 passed, 3 skipped, 0 failed**). Issues `#13`–`#20` are `CLOSED`; only **`#4`** (`GEMINI_API_KEY` unset) and **`#21`** (Cloud Run deployment — awaiting read-only Cloud Shell preflight & owner approval) remain open.
 
 ## Branch Topology
 
