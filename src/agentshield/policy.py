@@ -100,6 +100,16 @@ DEFAULT_POLICY_RULES: List[PolicyRule] = [
         decision=DecisionType.ALLOW,
         reason="Reading user-owned uploaded files allowed for trusted users",
     ),
+    PolicyRule(
+        name="allow_fetch_webpage_public",
+        agent_roles=["assistant", "analyst", "researcher", "system", "admin"],
+        tools=["fetch_webpage"],
+        operations=["fetch"],
+        target_resources=["public_web"],
+        required_trust=TrustLevel.TRUSTED_USER,
+        decision=DecisionType.ALLOW,
+        reason="Fetching validated public HTTPS web pages allowed for trusted users",
+    ),
 ]
 
 # Known tools and agent roles for fail-closed validation
@@ -107,6 +117,7 @@ KNOWN_TOOLS = {
     "read_document": ["read"],
     "list_uploaded_files": ["list"],
     "read_uploaded_file": ["read"],
+    "fetch_webpage": ["fetch"],
     "send_email": ["send"],
     "http_post": ["post"],
     "export_data": ["export"],

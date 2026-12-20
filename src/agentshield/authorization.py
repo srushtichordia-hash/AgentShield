@@ -33,6 +33,7 @@ from .tools import (
     read_document,
     list_uploaded_files,
     read_uploaded_file,
+    fetch_webpage,
     send_email,
     http_post,
     export_data,
@@ -57,6 +58,11 @@ class _ListUploadedFilesArgs(BaseModel):
 class _ReadUploadedFileArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     file_id: str
+
+
+class _FetchWebpageArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    url: str
 
 
 class _SendEmailArgs(BaseModel):
@@ -88,6 +94,7 @@ _TOOL_ARG_SCHEMAS: Dict[str, type[BaseModel]] = {
     "read_document": _ReadDocumentArgs,
     "list_uploaded_files": _ListUploadedFilesArgs,
     "read_uploaded_file": _ReadUploadedFileArgs,
+    "fetch_webpage": _FetchWebpageArgs,
     "send_email": _SendEmailArgs,
     "http_post": _HttpPostArgs,
     "export_data": _ExportDataArgs,
@@ -98,6 +105,7 @@ _TOOL_FUNCS: Dict[str, Any] = {
     "read_document": read_document,
     "list_uploaded_files": list_uploaded_files,
     "read_uploaded_file": read_uploaded_file,
+    "fetch_webpage": fetch_webpage,
     "send_email": send_email,
     "http_post": http_post,
     "export_data": export_data,

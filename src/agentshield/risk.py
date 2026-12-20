@@ -23,6 +23,7 @@ TOOL_BASE_RISK: Dict[str, int] = {
     "read_document": 10,
     "list_uploaded_files": 5,
     "read_uploaded_file": 10,
+    "fetch_webpage": 15,
     "send_email": 25,
     "http_post": 30,
     "export_data": 35,
@@ -52,6 +53,7 @@ TOOL_RISK_FACTORS: Dict[str, List[str]] = {
     "read_document": [],
     "list_uploaded_files": [],
     "read_uploaded_file": [],
+    "fetch_webpage": [],
     "send_email": ["external_network_call", "data_exfiltration"],
     "http_post": ["external_network_call", "data_exfiltration"],
     "export_data": ["data_exfiltration", "large_payload"],
@@ -119,6 +121,7 @@ class RiskEngine:
             "approved_contacts",
             "internal_systems",
             "user_uploads",
+            "public_web",
         ]:
             factor = next((f for f in RISK_FACTORS if f.name == "unknown_target"), None)
             if factor and factor.description not in factors:
