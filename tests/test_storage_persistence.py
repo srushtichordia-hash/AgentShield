@@ -339,6 +339,9 @@ def test_sqlite_lazy_init_permissions_and_schema_scope(tmp_path):
             "executed_allows",
             "audit_records",
             "execution_outbox",
+            "users",
+            "auth_sessions",
+            "resource_owners",
         }
         assert tables == expected_tables
     finally:

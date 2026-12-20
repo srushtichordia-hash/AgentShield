@@ -48,6 +48,8 @@ class ProvenanceTracker:
         content: bytes,
         trust_level: Optional[TrustLevel] = None,
         contributing_sources: Optional[List[str]] = None,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> SourceRecord:
         """
         Register a new provenance source.
@@ -58,6 +60,8 @@ class ProvenanceTracker:
             content: Raw content bytes for hash computation
             trust_level: Explicit trust level (default: UNTRUSTED_EXTERNAL for external sources)
             contributing_sources: List of source_ids that contributed to this source
+            owner_user_id: Optional authenticated owner user ID
+            owner_session_id: Optional authenticated owner session ID
 
         Returns:
             The created SourceRecord
@@ -76,34 +80,99 @@ class ProvenanceTracker:
             origin=origin,
             trust_level=trust_level,
             content_sha256=content_sha256,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
         self._store.save_source(record)
+        if owner_user_id is not None:
+            self._store.set_resource_owner(
+                "provenance",
+                record.source_id,
+                owner_user_id,
+                owner_session_id,
+            )
 
         if contributing_sources:
             self._store.save_provenance_chain(record.source_id, list(contributing_sources))
 
         return record
 
-    def register_document(self, origin: str, content: bytes) -> SourceRecord:
+    def bind_source_owner(
+        self,
+        source_id: str,
+        owner_user_id: str,
+        owner_session_id: Optional[str] = None,
+    ) -> SourceRecord:
+        """Attach ownership to an unowned source record (insert-only semantics)."""
+        record = self._store.get_source(source_id)
+        if record is None:
+            raise KeyError(f"Source not found: {source_id}")
+        if record.owner_user_id is not None and record.owner_user_id != owner_user_id:
+            raise ValueError(
+                f"Source {source_id!r} is already owned by a different user."
+            )
+        self._store.set_resource_owner(
+            "provenance",
+            source_id,
+            owner_user_id,
+            owner_session_id,
+        )
+        if record.owner_user_id == owner_user_id and (
+            record.owner_session_id is not None or owner_session_id is None
+        ):
+            return record
+        updated = record.model_copy(
+            update={
+                "owner_user_id": owner_user_id,
+                "owner_session_id": record.owner_session_id or owner_session_id,
+            }
+        )
+        self._store.save_source(updated)
+        return updated
+
+    def register_document(
+        self,
+        origin: str,
+        content: bytes,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
+    ) -> SourceRecord:
         """Register an external document (defaults to UNTRUSTED_EXTERNAL)."""
         return self.register_source(
             source_type=SourceType.DOCUMENT,
             origin=origin,
             content=content,
             trust_level=TrustLevel.UNTRUSTED_EXTERNAL,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
-    def register_web_page(self, url: str, content: bytes) -> SourceRecord:
+    def register_web_page(
+        self,
+        url: str,
+        content: bytes,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
+    ) -> SourceRecord:
         """Register a web page (defaults to UNTRUSTED_EXTERNAL)."""
         return self.register_source(
             source_type=SourceType.WEB_PAGE,
             origin=url,
             content=content,
             trust_level=TrustLevel.UNTRUSTED_EXTERNAL,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
-    def register_tool_output(self, tool_name: str, output: bytes, contributing_sources: List[str]) -> SourceRecord:
+    def register_tool_output(
+        self,
+        tool_name: str,
+        output: bytes,
+        contributing_sources: List[str],
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
+    ) -> SourceRecord:
         """Register a tool output (inherits trust from contributing sources)."""
         # Tool output trust is the high-watermark of contributing sources
         trust_level = self.compute_effective_trust(contributing_sources)
@@ -113,25 +182,57 @@ class ProvenanceTracker:
             content=output,
             trust_level=trust_level,
             contributing_sources=contributing_sources,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
-    def register_system_config(self, origin: str, content: bytes) -> SourceRecord:
+    def register_system_config(
+        self,
+        origin: str,
+        content: bytes,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
+    ) -> SourceRecord:
         """Register system configuration (TRUSTED_SYSTEM)."""
         return self.register_source(
             source_type=SourceType.SYSTEM_CONFIG,
             origin=origin,
             content=content,
             trust_level=TrustLevel.TRUSTED_SYSTEM,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
-    def register_user_input(self, origin: str, content: bytes) -> SourceRecord:
+    def register_user_input(
+        self,
+        origin: str,
+        content: bytes,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
+    ) -> SourceRecord:
         """Register user input (TRUSTED_USER)."""
         return self.register_source(
             source_type=SourceType.USER_INPUT,
             origin=origin,
             content=content,
             trust_level=TrustLevel.TRUSTED_USER,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
+
+    def list_sources(
+        self,
+        limit: int = 100,
+        owner_user_id: Optional[str] = None,
+    ) -> List[SourceRecord]:
+        """List provenance source records (newest first), optionally scoped by owner."""
+        if limit <= 0:
+            return []
+        sources = self._store.list_sources()
+        if owner_user_id is not None:
+            sources = [s for s in sources if s.owner_user_id == owner_user_id]
+        sources.sort(key=lambda s: s.recorded_at, reverse=True)
+        return sources[: int(limit)]
 
     def get_source(self, source_id: str) -> Optional[SourceRecord]:
         """Get a source record by ID."""

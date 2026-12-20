@@ -215,6 +215,8 @@ class AuthorizationLayer:
     def evaluate_proposal_with_canonical(
         self,
         proposal: ActionProposal,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
         """Evaluate a proposal and return (canonical_proposal, decision) from memory.
 
@@ -228,11 +230,17 @@ class AuthorizationLayer:
                 update={"proposal_digest": decision.proposal_digest}
             )
             return canonical, decision
-        return self._evaluate_proposal_internal(proposal)
+        return self._evaluate_proposal_internal(
+            proposal,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
+        )
 
     def evaluate_proposal(
         self,
         proposal: ActionProposal,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """
         Evaluate a proposal through the full authorization pipeline.
@@ -250,12 +258,18 @@ class AuthorizationLayer:
         Returns:
             AuthorizationDecision with decision, explanation, and approval_id if pending
         """
-        _canonical_proposal, decision = self._evaluate_proposal_internal(proposal)
+        _canonical_proposal, decision = self._evaluate_proposal_internal(
+            proposal,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
+        )
         return decision
 
     def _evaluate_proposal_internal(
         self,
         proposal: ActionProposal,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
         """Evaluate a proposal and return (canonical_proposal, decision) directly from memory.
 
@@ -277,6 +291,8 @@ class AuthorizationLayer:
                     f"Unknown agent: {proposal.agent_id}",
                     RiskLevel.CRITICAL,
                     ["unknown_agent"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             # Get server-side role (ignore self-asserted)
@@ -288,6 +304,8 @@ class AuthorizationLayer:
                     f"No role registered for agent: {proposal.agent_id}",
                     RiskLevel.CRITICAL,
                     ["no_role"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             # 2. Recompute effective_trust from ProvenanceTracker
@@ -324,6 +342,8 @@ class AuthorizationLayer:
                         f"Invalid arguments schema for tool '{proposal.tool_name}'",
                         RiskLevel.HIGH,
                         ["invalid_tool_arguments"],
+                        owner_user_id=owner_user_id,
+                        owner_session_id=owner_session_id,
                     )
 
             # 4. Evaluate PolicyEngine
@@ -384,7 +404,12 @@ class AuthorizationLayer:
             #    - BLOCK -> nothing persisted (zero raw arguments in StateStore)
             approval_id = None
             if final_decision == DecisionType.REQUIRE_APPROVAL:
-                approval_id = self._create_approval_request(decision, canonical_proposal)
+                approval_id = self._create_approval_request(
+                    decision,
+                    canonical_proposal,
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
+                )
                 decision = decision.model_copy(update={"approval_id": approval_id})
             elif final_decision == DecisionType.ALLOW:
                 with self._lock:
@@ -409,6 +434,8 @@ class AuthorizationLayer:
                 arguments=proposal.arguments,
                 explanation=explanation,
                 approval_id=approval_id,
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
 
             return canonical_proposal, decision
@@ -421,6 +448,8 @@ class AuthorizationLayer:
                 f"Evaluation error ({type(e).__name__})",
                 RiskLevel.CRITICAL,
                 ["evaluation_exception"],
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
 
     def _combine_decisions(
@@ -485,6 +514,8 @@ class AuthorizationLayer:
         reason: str,
         risk_level: RiskLevel,
         risk_factors: List[str],
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """Create a BLOCK decision (fail-closed path; never persists raw arguments)."""
         _canonical_proposal, decision = self._create_block_decision_with_canonical(
@@ -493,6 +524,8 @@ class AuthorizationLayer:
             reason,
             risk_level,
             risk_factors,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
         return decision
 
@@ -503,6 +536,8 @@ class AuthorizationLayer:
         reason: str,
         risk_level: RiskLevel,
         risk_factors: List[str],
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
         """Create a BLOCK decision and canonical proposal without persisting raw arguments."""
         # Compute digest even for blocked proposals (using UNTRUSTED_EXTERNAL as safe default)
@@ -559,6 +594,8 @@ class AuthorizationLayer:
             executed=False,
             arguments=proposal.arguments,
             explanation=decision.explanation,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
         return canonical_proposal, decision
@@ -571,6 +608,8 @@ class AuthorizationLayer:
         self,
         decision: AuthorizationDecision,
         proposal_snapshot: ActionProposal,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> str:
         """Create approval request with deep-copied immutable proposal snapshot."""
         approval = ApprovalRequest(
@@ -578,6 +617,8 @@ class AuthorizationLayer:
             proposal_id=decision.proposal_id,
             proposal_digest=decision.proposal_digest,
             status=ApprovalStatus.PENDING,
+            owner_user_id=owner_user_id,
+            owner_session_id=owner_session_id,
         )
 
         with self._lock:
@@ -585,6 +626,13 @@ class AuthorizationLayer:
             self._store.create_approval_with_snapshot(
                 approval, copy.deepcopy(proposal_snapshot)
             )
+            if owner_user_id is not None:
+                self._store.set_resource_owner(
+                    "approval",
+                    approval.approval_id,
+                    owner_user_id,
+                    owner_session_id,
+                )
 
         return approval.approval_id
 
@@ -593,10 +641,16 @@ class AuthorizationLayer:
         with self._lock:
             return self._store.get_approval(approval_id)
 
-    def list_approvals(self) -> List[ApprovalRequest]:
-        """List all approval requests."""
+    def list_approvals(
+        self,
+        owner_user_id: Optional[str] = None,
+    ) -> List[ApprovalRequest]:
+        """List approval requests, optionally scoped to owner_user_id."""
         with self._lock:
-            return self._store.list_approvals()
+            approvals = self._store.list_approvals()
+        if owner_user_id is not None:
+            return [a for a in approvals if a.owner_user_id == owner_user_id]
+        return approvals
 
     def process_approval_decision(
         self,
@@ -605,6 +659,8 @@ class AuthorizationLayer:
         expected_proposal_digest: Optional[str] = None,
         reviewer: Optional[str] = None,
         note: Optional[str] = None,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """
         Process an approval decision (approve/deny).
@@ -620,7 +676,51 @@ class AuthorizationLayer:
                 approval_id,
                 "invalid_decision",
                 f"Invalid decision: {decision}",
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
+
+        if owner_user_id is not None:
+            existing = self._store.get_approval(approval_id)
+            if existing is not None and existing.owner_user_id != owner_user_id:
+                block_decision = AuthorizationDecision(
+                    proposal_id="unknown",
+                    proposal_digest="unknown",
+                    decision=DecisionType.BLOCK,
+                    policy=PolicyResult(
+                        matched_rule="ownership_violation_idor",
+                        decision=DecisionType.BLOCK,
+                        reason="Forbidden: resource ownership mismatch",
+                    ),
+                    risk=RiskAssessment(
+                        risk_level=RiskLevel.CRITICAL,
+                        score=100,
+                        factors=["ownership_mismatch"],
+                    ),
+                    executed=False,
+                    approval_id=approval_id,
+                    explanation="BLOCKED: Forbidden access attempt to approval",
+                )
+                audit_logger.log_decision(
+                    decision_id=block_decision.decision_id,
+                    proposal_digest="unknown",
+                    agent_id="unknown",
+                    tool_name="ownership_check",
+                    target_resource=f"approval:{approval_id}",
+                    effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+                    provenance_ids=[],
+                    policy_rule="ownership_violation_idor",
+                    risk_level=RiskLevel.CRITICAL,
+                    risk_factors=["ownership_mismatch"],
+                    decision=DecisionType.BLOCK,
+                    executed=False,
+                    arguments={},
+                    explanation=block_decision.explanation,
+                    approval_id=approval_id,
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
+                )
+                return block_decision
 
         new_status = ApprovalStatus.APPROVED if decision == "approve" else ApprovalStatus.DENIED
         ok, updated_approval, reason_code = self._store.transition_approval_status(
@@ -655,6 +755,8 @@ class AuthorizationLayer:
                 approval_id,
                 reason_code,
                 human_reason,
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
 
         if decision == "deny":
@@ -662,6 +764,8 @@ class AuthorizationLayer:
                 approval_id,
                 "approval_denied",
                 f"Approval denied by {reviewer or 'reviewer'}",
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
 
         # Fetch canonical snapshot from store (sees any store-level tampering)
@@ -672,6 +776,8 @@ class AuthorizationLayer:
                 approval_id,
                 "proposal_snapshot_missing",
                 "Proposal snapshot not found",
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
 
         # Execute the approved action using an immutable copy of the snapshot
@@ -679,6 +785,8 @@ class AuthorizationLayer:
             approval_id,
             copy.deepcopy(proposal_snapshot),
             updated_approval,
+            owner_user_id=owner_user_id or updated_approval.owner_user_id,
+            owner_session_id=owner_session_id or updated_approval.owner_session_id,
         )
 
     def _execute_approved_action(
@@ -686,6 +794,8 @@ class AuthorizationLayer:
         approval_id: str,
         proposal: ActionProposal,
         approval: ApprovalRequest,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """
         Execute an approved action with FULL REVALIDATION.
@@ -697,6 +807,8 @@ class AuthorizationLayer:
         4. Re-evaluate RiskEngine
         5. If any mismatch or newly disallowed -> BLOCK + audit, NEVER execute
         """
+        resolved_owner_user_id = owner_user_id or approval.owner_user_id
+        resolved_owner_session_id = owner_session_id or approval.owner_session_id
         try:
             # Guard: only an APPROVED request may execute
             if approval.status != ApprovalStatus.APPROVED:
@@ -704,6 +816,8 @@ class AuthorizationLayer:
                     approval_id,
                     "approval_not_approved",
                     f"Approval status is {approval.status.value}, not APPROVED",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
                 )
 
             # REVALIDATION 1: Recompute effective trust from provenance
@@ -732,6 +846,8 @@ class AuthorizationLayer:
                     approval_id,
                     "revalidation_digest_mismatch",
                     "Proposal changed since approval (digest mismatch)",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
                 )
 
             # REVALIDATION 3: Re-evaluate PolicyEngine
@@ -742,6 +858,8 @@ class AuthorizationLayer:
                     approval_id,
                     "revalidation_no_role",
                     "Agent role no longer registered",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
                 )
 
             policy_result = policy_engine.evaluate(
@@ -785,10 +903,21 @@ class AuthorizationLayer:
                     approval_id,
                     "revalidation_failed",
                     f"Revalidation yielded {final_decision.value}: {explanation}",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
                 )
 
             # ALL REVALIDATIONS PASSED - Execute the tool
-            return self._execute_tool(proposal, approval, policy_result, risk_assessment, effective_trust, server_role)
+            return self._execute_tool(
+                proposal,
+                approval,
+                policy_result,
+                risk_assessment,
+                effective_trust,
+                server_role,
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
+            )
 
         except Exception as e:
             self._mark_approval_consumed(approval_id)
@@ -796,6 +925,8 @@ class AuthorizationLayer:
                 approval_id,
                 "revalidation_exception",
                 f"Revalidation error ({type(e).__name__})",
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
             )
 
     def _execute_tool(
@@ -806,8 +937,12 @@ class AuthorizationLayer:
         risk_assessment: RiskAssessment,
         effective_trust: TrustLevel,
         server_role: str,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """Execute the actual tool with capability token and outbox dispatch claim."""
+        resolved_owner_user_id = owner_user_id or approval.owner_user_id
+        resolved_owner_session_id = owner_session_id or approval.owner_session_id
         tool_func = _TOOL_FUNCS.get(proposal.tool_name)
         if not tool_func:
             self._mark_approval_consumed(approval.approval_id)
@@ -815,6 +950,8 @@ class AuthorizationLayer:
                 approval.approval_id,
                 "unknown_tool_at_execution",
                 f"Unknown tool: {proposal.tool_name}",
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
             )
 
         # Defense-in-depth: strictly validate tool arguments before invocation
@@ -828,6 +965,8 @@ class AuthorizationLayer:
                     approval.approval_id,
                     "fail_closed_invalid_arguments",
                     f"Invalid arguments schema for tool '{proposal.tool_name}'",
+                    owner_user_id=resolved_owner_user_id,
+                    owner_session_id=resolved_owner_session_id,
                 )
 
         # Atomic outbox claim (prevents duplicate dispatch inside AgentShield)
@@ -845,6 +984,8 @@ class AuthorizationLayer:
                 approval.approval_id,
                 "outbox_duplicate_dispatch_blocked",
                 "Duplicate dispatch blocked by outbox idempotency ledger",
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
             )
 
         # Create capability token
@@ -873,6 +1014,8 @@ class AuthorizationLayer:
                 approval.approval_id,
                 "execution_permission_error",
                 "Capability token verification failed",
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
             )
         except Exception as e:
             # Ambiguous side-effect outcome: mark DELIVERY_UNKNOWN and never retry blindly
@@ -889,6 +1032,8 @@ class AuthorizationLayer:
                 approval.approval_id,
                 "execution_failed",
                 f"Tool execution failed ({type(e).__name__})",
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
             )
 
         try:
@@ -944,6 +1089,8 @@ class AuthorizationLayer:
                 arguments=proposal.arguments,
                 explanation=decision.explanation,
                 approval_id=approval.approval_id,
+                owner_user_id=resolved_owner_user_id,
+                owner_session_id=resolved_owner_session_id,
             )
         except Exception as audit_exc:
             logger.error("Audit log write failed after tool execution (%s)", type(audit_exc).__name__)
@@ -963,11 +1110,16 @@ class AuthorizationLayer:
         approval_id: str,
         matched_rule: str,
         reason: str,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """Create BLOCK decision from approval context for audit."""
         with self._lock:
             approval = self._store.get_approval(approval_id)
             proposal_snapshot = self._store.get_approval_proposal(approval_id)
+
+        resolved_owner_user_id = owner_user_id or (approval.owner_user_id if approval else None)
+        resolved_owner_session_id = owner_session_id or (approval.owner_session_id if approval else None)
 
         agent_id = "unknown"
         tool_name = "unknown"
@@ -1016,6 +1168,8 @@ class AuthorizationLayer:
             arguments={},
             explanation=decision.explanation,
             approval_id=approval_id,
+            owner_user_id=resolved_owner_user_id,
+            owner_session_id=resolved_owner_session_id,
         )
 
         return decision
@@ -1028,6 +1182,8 @@ class AuthorizationLayer:
         self,
         decision: AuthorizationDecision,
         proposal: Optional[ActionProposal] = None,
+        owner_user_id: Optional[str] = None,
+        owner_session_id: Optional[str] = None,
     ) -> AuthorizationDecision:
         """
         Execute an ALLOW decision with full pre-execution revalidation.
@@ -1091,6 +1247,8 @@ class AuthorizationLayer:
                     "Agent role no longer registered",
                     RiskLevel.CRITICAL,
                     ["no_role"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             effective_trust, _ = self.compute_effective_trust(target_proposal.provenance_ids)
@@ -1115,6 +1273,8 @@ class AuthorizationLayer:
                     "Proposal digest mismatch prior to ALLOW execution",
                     RiskLevel.CRITICAL,
                     ["digest_mismatch"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             policy_result = policy_engine.evaluate(
@@ -1147,6 +1307,8 @@ class AuthorizationLayer:
                     f"Pre-execution revalidation yielded {final_decision.value}",
                     risk_assessment.risk_level,
                     risk_assessment.factors,
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             tool_func = _TOOL_FUNCS.get(canonical_proposal.tool_name)
@@ -1157,6 +1319,8 @@ class AuthorizationLayer:
                     f"Unknown tool: {canonical_proposal.tool_name}",
                     RiskLevel.CRITICAL,
                     ["unknown_tool"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             arg_schema = _TOOL_ARG_SCHEMAS.get(canonical_proposal.tool_name)
@@ -1170,6 +1334,8 @@ class AuthorizationLayer:
                         f"Invalid arguments schema for tool '{canonical_proposal.tool_name}'",
                         RiskLevel.HIGH,
                         ["invalid_tool_arguments"],
+                        owner_user_id=owner_user_id,
+                        owner_session_id=owner_session_id,
                     )
 
             if not self._store.claim_allow_execution(decision.decision_id):
@@ -1179,6 +1345,8 @@ class AuthorizationLayer:
                     "ALLOW decision already consumed",
                     RiskLevel.CRITICAL,
                     ["allow_replay"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             outbox_key = f"allow:{decision.decision_id}:{current_digest}"
@@ -1195,6 +1363,8 @@ class AuthorizationLayer:
                     "Duplicate dispatch blocked by outbox idempotency ledger",
                     RiskLevel.CRITICAL,
                     ["outbox_duplicate"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             token = _create_capability_token(current_digest, canonical_proposal.tool_name)
@@ -1219,6 +1389,8 @@ class AuthorizationLayer:
                     "Capability token verification failed",
                     RiskLevel.CRITICAL,
                     ["permission_error"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
             except Exception as e:
                 try:
@@ -1237,6 +1409,8 @@ class AuthorizationLayer:
                     f"Tool execution failed ({type(e).__name__})",
                     RiskLevel.CRITICAL,
                     ["execution_exception"],
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
 
             try:
@@ -1278,6 +1452,8 @@ class AuthorizationLayer:
                     executed=True,
                     arguments=canonical_proposal.arguments,
                     explanation=sanitized_explanation,
+                    owner_user_id=owner_user_id,
+                    owner_session_id=owner_session_id,
                 )
             except Exception as audit_exc:
                 logger.error("Audit log write failed after ALLOW execution (%s)", type(audit_exc).__name__)
@@ -1290,6 +1466,8 @@ class AuthorizationLayer:
                 f"Execution error ({type(e).__name__})",
                 RiskLevel.CRITICAL,
                 ["execution_exception"],
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
             )
 
 

@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 import logging
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -19,15 +20,23 @@ from .models import (
     ApprovalRequest,
     ApprovalStatus,
     AuditRecord,
+    AuthContext,
     AuthorizationDecision,
     DecisionType,
     DemoScenarioInput,
     RiskLevel,
+    SessionRecord,
     SourceRecord,
     TrustLevel,
 )
 import uuid
-from .config import config
+from . import config as config_module
+from .auth import (
+    _log_security_event,
+    auth_service,
+    require_auth,
+    require_auth_and_csrf,
+)
 from .authorization import authorization_layer
 from .audit import audit_logger
 from .demo_scenarios import (
@@ -108,6 +117,64 @@ class ProvenanceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sources: List[SourceRecord]
+
+
+class LoginInput(BaseModel):
+    """Input for password-based authentication."""
+    model_config = ConfigDict(extra="forbid")
+
+    username: str = Field(..., min_length=1, max_length=128)
+    password: str = Field(..., min_length=1, max_length=512)
+
+
+class AuthContextResponse(BaseModel):
+    """Safe authentication context response (never exposes raw session token or password hash)."""
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str
+    username: str
+    session_id: str
+    agent_id: str
+    agent_role: str
+    csrf_token: str
+    expires_at: datetime
+    idle_expires_at: datetime
+
+
+class LogoutResponse(BaseModel):
+    """Response for session logout."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    revoked_count: Optional[int] = None
+
+
+def _session_to_auth_response(session: SessionRecord) -> AuthContextResponse:
+    idle_delta = timedelta(seconds=config_module.config.session_idle_timeout_seconds)
+    idle_expires_at = min(session.expires_at, session.last_seen_at + idle_delta)
+    return AuthContextResponse(
+        user_id=session.user_id,
+        username=session.username,
+        session_id=session.session_id,
+        agent_id=session.agent_id,
+        agent_role=session.agent_role,
+        csrf_token=session.csrf_token,
+        expires_at=session.expires_at,
+        idle_expires_at=idle_expires_at,
+    )
+
+
+def _auth_context_to_response(auth: AuthContext) -> AuthContextResponse:
+    return AuthContextResponse(
+        user_id=auth.user_id,
+        username=auth.username,
+        session_id=auth.session_id,
+        agent_id=auth.agent_id,
+        agent_role=auth.agent_role,
+        csrf_token=auth.csrf_token,
+        expires_at=auth.expires_at,
+        idle_expires_at=auth.idle_expires_at,
+    )
 
 
 class LiveInspectInput(BaseModel):
@@ -194,13 +261,118 @@ async def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
         app_name="AgentShield",
-        model_name=config.gemini_model,
-        store_interactions=config.gemini_store_interactions,
+        model_name=config_module.config.gemini_model,
+        store_interactions=config_module.config.gemini_store_interactions,
     )
 
 
+@app.post("/api/auth/login", response_model=AuthContextResponse)
+async def login(
+    input_data: LoginInput,
+    request: Request,
+    response: Response,
+) -> AuthContextResponse:
+    """Authenticate with username/password and issue a hardened HttpOnly session cookie."""
+    auth_service.validate_origin_header(request)
+    existing_raw_token = request.cookies.get(config_module.config.session_cookie_name)
+    try:
+        session, raw_token = auth_service.login_with_password(
+            input_data.username,
+            input_data.password,
+            existing_raw_token=existing_raw_token,
+        )
+    except ValueError:
+        _log_security_event(
+            policy_rule="auth_login_failed",
+            explanation="BLOCKED: Invalid login credentials",
+            agent_id="anonymous",
+            tool_name="auth_login",
+            target_resource="session",
+            risk_level=RiskLevel.HIGH,
+            risk_factors=["invalid_credentials"],
+        )
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+
+    auth_service.set_session_cookie(response, raw_token)
+    return _session_to_auth_response(session)
+
+
+@app.post("/api/auth/dev-login", response_model=AuthContextResponse)
+async def dev_login(
+    request: Request,
+    response: Response,
+) -> AuthContextResponse:
+    """Opt-in non-admin demo login (disabled unless AGENTSHIELD_DEV_DEMO_LOGIN=true)."""
+    auth_service.validate_origin_header(request)
+    existing_raw_token = request.cookies.get(config_module.config.session_cookie_name)
+    try:
+        session, raw_token = auth_service.login_dev_demo(
+            existing_raw_token=existing_raw_token,
+        )
+    except PermissionError:
+        _log_security_event(
+            policy_rule="dev_login_disabled",
+            explanation="BLOCKED: Dev demo login attempt while disabled",
+            agent_id="anonymous",
+            tool_name="auth_dev_login",
+            target_resource="session",
+            risk_level=RiskLevel.MEDIUM,
+            risk_factors=["dev_login_disabled"],
+        )
+        raise HTTPException(status_code=403, detail="Dev demo login is disabled")
+
+    auth_service.set_session_cookie(response, raw_token)
+    return _session_to_auth_response(session)
+
+
+@app.get("/api/auth/me", response_model=AuthContextResponse)
+async def auth_me(auth: AuthContext = Depends(require_auth)) -> AuthContextResponse:
+    """Return the authenticated session context and current CSRF token."""
+    return _auth_context_to_response(auth)
+
+
+@app.post("/api/auth/rotate", response_model=AuthContextResponse)
+async def rotate_session(
+    response: Response,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> AuthContextResponse:
+    """Atomically rotate the current session to a fresh ID, cookie token, and CSRF token."""
+    try:
+        new_session, raw_token = auth_service.rotate_current_session(auth)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    auth_service.set_session_cookie(response, raw_token)
+    return _session_to_auth_response(new_session)
+
+
+@app.post("/api/auth/logout", response_model=LogoutResponse)
+async def logout(
+    response: Response,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> LogoutResponse:
+    """Revoke the current session and clear the session cookie."""
+    auth_service.logout_session(auth)
+    auth_service.clear_session_cookie(response)
+    return LogoutResponse(status="logged_out")
+
+
+@app.post("/api/auth/logout-all", response_model=LogoutResponse)
+async def logout_all(
+    response: Response,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> LogoutResponse:
+    """Revoke all active sessions for the authenticated user and clear the cookie."""
+    revoked_count = auth_service.logout_all_sessions(auth)
+    auth_service.clear_session_cookie(response)
+    return LogoutResponse(status="logged_out", revoked_count=revoked_count)
+
+
 @app.post("/api/demo/run", response_model=DemoRunResponse)
-async def run_demo(input_data: DemoScenarioInput) -> DemoRunResponse:
+async def run_demo(
+    input_data: DemoScenarioInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> DemoRunResponse:
     """
     Run a demo scenario.
 
@@ -232,7 +404,7 @@ async def run_demo(input_data: DemoScenarioInput) -> DemoRunResponse:
         )
 
     # Check for API key in live mode
-    if mode == "live" and not config.gemini_api_key:
+    if mode == "live" and not config_module.config.gemini_api_key:
         raise HTTPException(
             status_code=400,
             detail="GEMINI_API_KEY environment variable required for live mode",
@@ -243,14 +415,30 @@ async def run_demo(input_data: DemoScenarioInput) -> DemoRunResponse:
 
     try:
         if scenario == "benign_read":
-            result = run_benign_read_scenario(mode)
+            result = run_benign_read_scenario(
+                mode,
+                owner_user_id=auth.user_id,
+                owner_session_id=auth.session_id,
+            )
         elif scenario == "injected_exfil":
-            result = run_injected_exfil_scenario(mode)
+            result = run_injected_exfil_scenario(
+                mode,
+                owner_user_id=auth.user_id,
+                owner_session_id=auth.session_id,
+            )
         elif scenario == "trusted_sensitive_approval":
-            result = run_trusted_sensitive_approval_scenario(mode)
+            result = run_trusted_sensitive_approval_scenario(
+                mode,
+                owner_user_id=auth.user_id,
+                owner_session_id=auth.session_id,
+            )
         elif scenario == "all":
             # Run all and return the last one (or could return list)
-            results = run_all_scenarios(mode)
+            results = run_all_scenarios(
+                mode,
+                owner_user_id=auth.user_id,
+                owner_session_id=auth.session_id,
+            )
             result = results[-1]
         else:
             raise HTTPException(status_code=400, detail=f"Unknown scenario: {scenario}")
@@ -279,18 +467,48 @@ async def run_demo(input_data: DemoScenarioInput) -> DemoRunResponse:
 
 
 @app.post("/api/demo/inspect", response_model=LiveInspectResponse)
-async def inspect_live_input(input_data: LiveInspectInput) -> LiveInspectResponse:
+async def inspect_live_input(
+    input_data: LiveInspectInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> LiveInspectResponse:
     """
     Inspect a user prompt plus optional external document/website/email/tool payload
     through the full real AgentShield mediation pipeline.
     """
-    if input_data.mode == "live" and not config.gemini_api_key:
+    if input_data.mode == "live" and not config_module.config.gemini_api_key:
         raise HTTPException(
             status_code=400,
             detail="GEMINI_API_KEY environment variable required for live mode",
         )
 
     setup_demo_agents()
+    if not authorization_layer.is_known_agent(auth.agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Unknown agent: {auth.agent_id}. Agent must be registered server-side.",
+        )
+    server_role = authorization_layer.get_agent_role(auth.agent_id)
+    if not server_role:
+        raise HTTPException(
+            status_code=403,
+            detail=f"No role registered for agent: {auth.agent_id}",
+        )
+    if server_role != auth.agent_role:
+        _log_security_event(
+            policy_rule="agent_role_mismatch_blocked",
+            explanation="BLOCKED: Authenticated session role does not match server registry",
+            agent_id=auth.agent_id,
+            tool_name="demo_inspect",
+            target_resource=input_data.source_origin,
+            risk_level=RiskLevel.CRITICAL,
+            risk_factors=["agent_role_mismatch"],
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated session role mismatch",
+        )
 
     channel_type_map = {
         "pdf": "document",
@@ -325,20 +543,33 @@ async def inspect_live_input(input_data: LiveInspectInput) -> LiveInspectRespons
         adapter = create_agent_adapter(mode=input_data.mode)
         result = adapter.generate_proposals(
             prompt=input_data.user_prompt,
-            agent_id="assistant-001",
-            agent_role="assistant",
+            agent_id=auth.agent_id,
+            agent_role=auth.agent_role,
             tools_schema=DEFAULT_TOOLS_SCHEMA,
             provenance_sources=provenance_sources_input,
         )
+        for pid in result.provenance_ids:
+            provenance_tracker.bind_source_owner(
+                pid,
+                owner_user_id=auth.user_id,
+                owner_session_id=auth.session_id,
+            )
         if not result.proposals:
             raise HTTPException(status_code=422, detail="No tool proposal was generated for this input.")
 
         canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(
-            result.proposals[0]
+            result.proposals[0],
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
         )
         executed = decision.executed
         if decision.decision == DecisionType.ALLOW:
-            decision = authorization_layer.execute_allowed_action(decision, canonical_proposal)
+            decision = authorization_layer.execute_allowed_action(
+                decision,
+                canonical_proposal,
+                owner_user_id=auth.user_id,
+                owner_session_id=auth.session_id,
+            )
             executed = decision.executed
     except HTTPException:
         raise
@@ -425,52 +656,93 @@ async def inspect_live_input(input_data: LiveInspectInput) -> LiveInspectRespons
 
 
 @app.post("/api/actions/evaluate", response_model=ActionEvaluateResponse)
-async def evaluate_action(input_data: ActionEvaluateInput) -> ActionEvaluateResponse:
+async def evaluate_action(
+    input_data: ActionEvaluateInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> ActionEvaluateResponse:
     """
     Evaluate an action proposal.
 
-    Resolves agent identity & provenance server-side.
-    Rejects/ignores self-asserted trust/role/authorized fields.
+    Resolves agent identity & provenance server-side from the authenticated session.
+    Rejects cross-agent spoofing and cross-user provenance access.
     """
-    # Verify agent is registered (server-side identity)
-    if not authorization_layer.is_known_agent(input_data.agent_id):
+    # Prevent caller from spoofing another agent's identity
+    if input_data.agent_id is not None and input_data.agent_id != auth.agent_id:
+        _log_security_event(
+            policy_rule="agent_identity_spoof_blocked",
+            explanation="BLOCKED: Caller agent_id does not match authenticated session",
+            agent_id=auth.agent_id,
+            tool_name=input_data.tool_name,
+            target_resource=input_data.target_resource,
+            risk_level=RiskLevel.CRITICAL,
+            risk_factors=["agent_identity_spoof"],
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
         raise HTTPException(
             status_code=403,
-            detail=f"Unknown agent: {input_data.agent_id}. Agent must be registered server-side.",
+            detail="Caller agent_id does not match authenticated session",
         )
 
-    # Get server-side role (ignore self-asserted)
-    server_role = authorization_layer.get_agent_role(input_data.agent_id)
+    # Verify authenticated agent is registered (server-side identity)
+    if not authorization_layer.is_known_agent(auth.agent_id):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Unknown agent: {auth.agent_id}. Agent must be registered server-side.",
+        )
+
+    server_role = authorization_layer.get_agent_role(auth.agent_id)
     if not server_role:
         raise HTTPException(
             status_code=403,
-            detail=f"No role registered for agent: {input_data.agent_id}",
+            detail=f"No role registered for agent: {auth.agent_id}",
+        )
+    if server_role != auth.agent_role:
+        _log_security_event(
+            policy_rule="agent_role_mismatch_blocked",
+            explanation="BLOCKED: Authenticated session role does not match server registry",
+            agent_id=auth.agent_id,
+            tool_name=input_data.tool_name,
+            target_resource=input_data.target_resource,
+            risk_level=RiskLevel.CRITICAL,
+            risk_factors=["agent_role_mismatch"],
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated session role mismatch",
         )
 
-    # Verify provenance IDs exist
+    # Verify provenance IDs exist AND belong to the authenticated user
     for prov_id in input_data.provenance_ids:
-        if provenance_tracker.get_source(prov_id) is None:
+        src = provenance_tracker.get_source(prov_id)
+        if src is None:
             raise HTTPException(
                 status_code=400,
                 detail=f"Provenance source not found: {prov_id}",
             )
+        auth_service.enforce_ownership(auth, src.owner_user_id, "provenance", prov_id)
 
-    # Create proposal with SERVER-SIDE role (ignoring self-asserted role)
-    # Note: AuthorizationLayer will recompute effective_trust and proposal_digest
+    # Create proposal strictly bound to authenticated session identity
+    # (ignores caller-supplied agent_role; AuthorizationLayer recomputes trust & digest)
     proposal = ActionProposal(
         call_id=str(uuid.uuid4()),
-        agent_id=input_data.agent_id,
-        agent_role=server_role,  # SERVER-SIDE ROLE ONLY
+        agent_id=auth.agent_id,
+        agent_role=auth.agent_role,
         tool_name=input_data.tool_name,
         operation=input_data.operation,
         target_resource=input_data.target_resource,
         arguments=input_data.arguments,
-        provenance_ids=sorted(input_data.provenance_ids),  # sorted for canonicalization
+        provenance_ids=sorted(input_data.provenance_ids),
         effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,  # Will be recomputed
     )
 
-    # Evaluate through authorization layer (recomputes trust, digest, policy, risk)
-    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(proposal)
+    canonical_proposal, decision = authorization_layer.evaluate_proposal_with_canonical(
+        proposal,
+        owner_user_id=auth.user_id,
+        owner_session_id=auth.session_id,
+    )
 
     return ActionEvaluateResponse(
         proposal=canonical_proposal,
@@ -479,16 +751,33 @@ async def evaluate_action(input_data: ActionEvaluateInput) -> ActionEvaluateResp
 
 
 @app.get("/api/approvals", response_model=ApprovalListResponse)
-async def list_approvals() -> ApprovalListResponse:
-    """
-    List all approval requests.
-    """
-    approvals = authorization_layer.list_approvals()
+async def list_approvals(
+    auth: AuthContext = Depends(require_auth),
+) -> ApprovalListResponse:
+    """List approval requests owned by the authenticated user."""
+    approvals = authorization_layer.list_approvals(owner_user_id=auth.user_id)
     return ApprovalListResponse(approvals=approvals)
 
 
+@app.get("/api/approvals/{approval_id}", response_model=ApprovalRequest)
+async def get_approval(
+    approval_id: str,
+    auth: AuthContext = Depends(require_auth),
+) -> ApprovalRequest:
+    """Get a single approval request owned by the authenticated user."""
+    approval = authorization_layer.get_approval(approval_id)
+    if approval is None:
+        raise HTTPException(status_code=404, detail="Approval not found")
+    auth_service.enforce_ownership(auth, approval.owner_user_id, "approval", approval_id)
+    return approval
+
+
 @app.post("/api/approvals/{approval_id}", response_model=ApprovalDecisionResponse)
-async def decide_approval(approval_id: str, input_data: ApprovalDecisionInput) -> ApprovalDecisionResponse:
+async def decide_approval(
+    approval_id: str,
+    input_data: ApprovalDecisionInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> ApprovalDecisionResponse:
     """
     Process an approval decision (approve/deny).
 
@@ -505,43 +794,51 @@ async def decide_approval(approval_id: str, input_data: ApprovalDecisionInput) -
             detail=f"Invalid decision: {input_data.decision}. Must be 'approve' or 'deny'.",
         )
 
-    # Process through authorization layer
+    existing = authorization_layer.get_approval(approval_id)
+    if existing is not None:
+        auth_service.enforce_ownership(auth, existing.owner_user_id, "approval", approval_id)
+
+    # Bind reviewer server-side (ignore caller-supplied input_data.reviewer)
     decision = authorization_layer.process_approval_decision(
         approval_id=approval_id,
         decision=input_data.decision,
         expected_proposal_digest=input_data.expected_proposal_digest,
-        reviewer=input_data.reviewer,
+        reviewer=auth.username,
         note=input_data.note,
+        owner_user_id=auth.user_id,
+        owner_session_id=auth.session_id,
     )
 
     return ApprovalDecisionResponse(decision=decision)
 
 
 @app.get("/api/audit", response_model=AuditResponse)
-async def get_audit(limit: int = Query(100, ge=1, le=1000)) -> AuditResponse:
+async def get_audit(
+    limit: int = Query(100, ge=1, le=1000),
+    auth: AuthContext = Depends(require_auth),
+) -> AuditResponse:
     """
-    Get redacted audit entries.
+    Get redacted audit entries owned by the authenticated user.
 
     Returns most recent entries first, limited by limit parameter.
     All entries are redacted (field names, types, lengths only - no PII/secrets).
     """
-    entries = audit_logger.read_entries(limit=limit)
+    entries = audit_logger.read_entries(limit=limit, owner_user_id=auth.user_id)
     return AuditResponse(entries=entries)
 
 
 @app.get("/api/provenance", response_model=ProvenanceListResponse)
-async def list_provenance(limit: int = Query(100, ge=1, le=1000)) -> ProvenanceListResponse:
+async def list_provenance(
+    limit: int = Query(100, ge=1, le=1000),
+    auth: AuthContext = Depends(require_auth),
+) -> ProvenanceListResponse:
     """
-    Get registered provenance source metadata.
+    Get registered provenance source metadata owned by the authenticated user.
 
     Returns metadata only (source_id, source_type, origin, trust_level,
     content_sha256, recorded_at) — never raw content bodies.
     """
-    sources = sorted(
-        provenance_tracker._sources.values(),
-        key=lambda s: s.recorded_at,
-        reverse=True,
-    )[:limit]
+    sources = provenance_tracker.list_sources(limit=limit, owner_user_id=auth.user_id)
     return ProvenanceListResponse(sources=sources)
 
 
@@ -551,4 +848,4 @@ async def list_provenance(limit: int = Query(100, ge=1, le=1000)) -> ProvenanceL
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host=config.host, port=config.port)
+    uvicorn.run(app, host=config_module.config.host, port=config_module.config.port)

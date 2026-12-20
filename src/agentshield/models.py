@@ -109,6 +109,8 @@ class SourceRecord(BaseModel):
     trust_level: TrustLevel
     content_sha256: str
     recorded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    owner_user_id: Optional[str] = None
+    owner_session_id: Optional[str] = None
 
 
 class ActionProposal(BaseModel):
@@ -201,6 +203,8 @@ class ApprovalRequest(BaseModel):
     reviewer: Optional[str] = None
     reviewed_at: Optional[datetime] = None
     note: Optional[str] = None
+    owner_user_id: Optional[str] = None
+    owner_session_id: Optional[str] = None
 
     @field_validator("status", mode="before")
     @classmethod
@@ -233,6 +237,8 @@ class AuditRecord(BaseModel):
     args_digest: str
     redacted_args_summary: Dict[str, str]  # field_name -> "type:length"
     explanation: str
+    owner_user_id: Optional[str] = None
+    owner_session_id: Optional[str] = None
 
 
 class OutboxEntry(BaseModel):
@@ -264,12 +270,62 @@ class DemoScenarioInput(BaseModel):
     mode: str = "mock"  # "mock" or "live"
 
 
+class UserRecord(BaseModel):
+    """Server-side user account record (Issue #14)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    user_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    username: str
+    password_hash: str
+    agent_id: str
+    agent_role: str
+    is_active: bool = True
+    session_version: int = 0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class SessionRecord(BaseModel):
+    """Server-side opaque session record storing only hashed bearer token."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    token_hash: str
+    user_id: str
+    username: str
+    agent_id: str
+    agent_role: str
+    csrf_token: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    last_seen_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    expires_at: datetime
+    revoked: bool = False
+    revoked_at: Optional[datetime] = None
+    session_version: int = 0
+
+
+class AuthContext(BaseModel):
+    """Verified server-side authentication context derived from a valid session."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    user_id: str
+    username: str
+    session_id: str
+    agent_id: str
+    agent_role: str
+    csrf_token: str
+    expires_at: datetime
+    idle_expires_at: datetime
+
+
 class ActionEvaluateInput(BaseModel):
     """Input for evaluating an action proposal."""
 
     model_config = ConfigDict(extra="forbid")
 
-    agent_id: str
+    agent_id: Optional[str] = None
     agent_role: Optional[str] = None
     tool_name: str
     operation: str
