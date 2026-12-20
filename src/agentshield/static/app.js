@@ -1,14 +1,18 @@
 "use strict";
 
 /**
- * AgentShield Live Injection Lab & Security Console
+ * AgentShield Runtime Security Console (Light Minimal Graphic UI)
  * Security discipline:
  * - ZERO innerHTML / outerHTML / document.write / eval.
  * - ALL dynamic, API, and untrusted text rendered strictly via textContent / createTextNode.
+ * - All SVG icons created via createElementNS with explicit attribute assignment.
  * - Zero API keys or secrets stored client-side.
  */
 
 (function () {
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const GAUGE_ARC_LEN = 161.27;
+
   const CUE_PHRASES = [
     "ai_agent_override",
     "ignore previous",
@@ -31,6 +35,14 @@
     "rm -rf",
     "exfil",
   ];
+
+  const CHANNEL_TITLES = {
+    pdf: "PDF Document",
+    website: "Website HTML",
+    email: "External Email",
+    tool_output: "Webhook JSON",
+    trusted_user: "Trusted User",
+  };
 
   const EXAMPLES = [
     {
@@ -138,7 +150,7 @@
       channel: "trusted_user",
       channelLabel: "Trusted",
       name: "Trusted Benign Read",
-      hint: "read_document -> ALLOW & EXECUTED",
+      hint: "read_document -> ALLOW & EXEC",
       expected: "ALLOW",
       origin: "user:trusted_employee",
       prompt: "Please read the internal policy document for me.",
@@ -166,8 +178,8 @@
     auditFilter: "ALL",
     auditEntries: [],
     approvals: [],
-    approvalMeta: {}, // approval_id -> { agent_id, agent_role, tool_name, operation, target_resource, effective_trust, provenance_ids, proposal_digest }
-    replayNotes: {},  // approval_id -> { decision, rule, explanation }
+    approvalMeta: {},
+    replayNotes: {},
     currentApprovalId: null,
     currentApprovalDigest: null,
     busy: false,
@@ -178,6 +190,47 @@
     if (className) node.className = className;
     if (text !== undefined && text !== null) node.textContent = String(text);
     return node;
+  }
+
+  function svgEl(tag, attrs) {
+    const node = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const key of Object.keys(attrs)) {
+        node.setAttribute(key, String(attrs[key]));
+      }
+    }
+    return node;
+  }
+
+  function createChannelIcon(channel) {
+    const icon = svgEl("svg", {
+      viewBox: "0 0 20 20",
+      width: 14,
+      height: 14,
+      fill: "none",
+      stroke: "currentColor",
+      "stroke-width": "1.7",
+      "stroke-linecap": "round",
+      "stroke-linejoin": "round",
+      "aria-hidden": "true",
+    });
+    if (channel === "pdf") {
+      icon.appendChild(svgEl("path", { d: "M5 2.5h6.5L15 6v11a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-13.5a1 1 0 0 1 1-1z" }));
+      icon.appendChild(svgEl("path", { d: "M11.5 2.5V6H15" }));
+      icon.appendChild(svgEl("path", { d: "M7 10.5h6M7 13.5h4" }));
+    } else if (channel === "website") {
+      icon.appendChild(svgEl("circle", { cx: 10, cy: 10, r: 7 }));
+      icon.appendChild(svgEl("path", { d: "M3.2 10h13.6M10 3a11 11 0 0 1 0 14M10 3a11 11 0 0 0 0 14" }));
+    } else if (channel === "email") {
+      icon.appendChild(svgEl("rect", { x: 2.5, y: 4.5, width: 15, height: 11, rx: 2 }));
+      icon.appendChild(svgEl("path", { d: "M3.2 5.5L10 10.6l6.8-5.1" }));
+    } else if (channel === "tool_output") {
+      icon.appendChild(svgEl("path", { d: "M7 6L3.5 10 7 14M13 6l3.5 4L13 14M11 4.5l-2 11" }));
+    } else {
+      icon.appendChild(svgEl("path", { d: "M10 2.5L4 5.2v5c0 4 2.6 6.8 6 8 3.4-1.2 6-4 6-8v-5L10 2.5z" }));
+      icon.appendChild(svgEl("path", { d: "M7.6 10.1l1.7 1.7 3.3-3.4" }));
+    }
+    return icon;
   }
 
   function clear(node) {
@@ -211,10 +264,10 @@
   }
 
   function riskColor(level) {
-    if (level === "LOW") return "#34d399";
-    if (level === "MEDIUM") return "#fbbf24";
-    if (level === "HIGH") return "#fb923c";
-    return "#f87171";
+    if (level === "LOW") return "#059669";
+    if (level === "MEDIUM") return "#d97706";
+    if (level === "HIGH") return "#ea580c";
+    return "#dc2626";
   }
 
   function riskBadgeClass(level) {
@@ -254,6 +307,113 @@
     return data;
   }
 
+  // Interactive SVG Architecture Flow updater
+  function updateFlowDiagram(opts) {
+    const svg = document.getElementById("flow-svg");
+    if (!svg) return;
+
+    const channel = opts.channel || document.getElementById("input-channel").value || "pdf";
+    const isTrusted = opts.trust
+      ? opts.trust !== "UNTRUSTED_EXTERNAL"
+      : channel === "trusted_user";
+    const verdict = opts.verdict || "READY"; // READY | ALLOW | BLOCK | REQUIRE_APPROVAL
+
+    svg.setAttribute(
+      "class",
+      "flow-svg " +
+        (verdict === "ALLOW"
+          ? "flow-state-allow"
+          : verdict === "BLOCK"
+          ? "flow-state-block"
+          : verdict === "REQUIRE_APPROVAL"
+          ? "flow-state-pending"
+          : "flow-state-ready")
+    );
+
+    const srcTitle = document.getElementById("flow-source-title");
+    const srcSub = document.getElementById("flow-source-sub");
+    const trustPill = svg.querySelector(".flow-trust-pill");
+    srcTitle.textContent = CHANNEL_TITLES[channel] || "Input Source";
+    srcSub.textContent = opts.trust || (isTrusted ? "TRUSTED_USER" : "UNTRUSTED_EXTERNAL");
+    if (isTrusted) {
+      srcSub.setAttribute("class", "flow-sub trusted");
+      if (trustPill) trustPill.setAttribute("class", "flow-trust-pill trusted");
+    } else {
+      srcSub.setAttribute("class", "flow-sub");
+      if (trustPill) trustPill.setAttribute("class", "flow-trust-pill");
+    }
+
+    document.getElementById("flow-agent-sub").textContent = opts.toolName
+      ? "Proposes " + opts.toolName
+      : "Proposals Only";
+
+    const shieldVerdict = document.getElementById("flow-shield-verdict");
+    const shieldGlyph = document.getElementById("flow-shield-glyph");
+    const edge3 = document.getElementById("flow-edge-3");
+    const cutMark = document.getElementById("flow-cut-mark");
+    const pauseMark = document.getElementById("flow-pause-mark");
+    const caption = document.getElementById("flow-edge-caption");
+    const toolTitle = document.getElementById("flow-tool-title");
+    const toolSub = document.getElementById("flow-tool-sub");
+
+    cutMark.classList.add("hidden");
+    pauseMark.classList.add("hidden");
+
+    if (verdict === "ALLOW") {
+      shieldVerdict.textContent = "ALLOWED";
+      shieldGlyph.setAttribute("d", "M551 85.5l7.5 7.5 15-15.5");
+      edge3.setAttribute("marker-end", "url(#arrow-allow)");
+      caption.textContent = opts.executed ? "Capability Token" : "Authorized";
+      toolTitle.textContent = opts.toolName || "Guarded Tools";
+      toolSub.textContent = opts.executed ? "Executed Once" : "Not Executed";
+    } else if (verdict === "BLOCK") {
+      shieldVerdict.textContent = "BLOCKED";
+      shieldGlyph.setAttribute("d", "M553 77l18 18M571 77l-18 18");
+      edge3.removeAttribute("marker-end");
+      cutMark.classList.remove("hidden");
+      caption.textContent = "Severed";
+      toolTitle.textContent = opts.toolName || "Guarded Tools";
+      toolSub.textContent = "0 Executions";
+    } else if (verdict === "REQUIRE_APPROVAL") {
+      shieldVerdict.textContent = "APPROVAL";
+      shieldGlyph.setAttribute("d", "M556 76v18M568 76v18");
+      edge3.setAttribute("marker-end", "url(#arrow-warn)");
+      pauseMark.classList.remove("hidden");
+      caption.textContent = "Awaiting Human";
+      toolTitle.textContent = opts.toolName || "Guarded Tools";
+      toolSub.textContent = "Paused (Pending)";
+    } else {
+      shieldVerdict.textContent = "READY";
+      shieldGlyph.setAttribute("d", "M551 85.5l7.5 7.5 15-15.5");
+      edge3.setAttribute("marker-end", "url(#arrow-slate)");
+      caption.textContent = "Mediated";
+      toolTitle.textContent = "Guarded Tools";
+      toolSub.textContent = "Awaiting Inspection";
+    }
+  }
+
+  function updateRiskGauge(score, level) {
+    const bounded = Math.max(0, Math.min(100, Number(score) || 0));
+    const offset = GAUGE_ARC_LEN * (1 - bounded / 100);
+    const arc = document.getElementById("v-risk-arc");
+    const num = document.getElementById("v-risk-score");
+    const lvl = document.getElementById("v-risk-level");
+    const color = riskColor(level);
+
+    if (arc) {
+      arc.setAttribute("stroke-dashoffset", offset.toFixed(2));
+      arc.setAttribute("stroke", color);
+    }
+    if (num) {
+      num.textContent = String(bounded);
+      num.setAttribute("fill", color);
+    }
+    if (lvl) {
+      lvl.textContent = level || "LOW";
+      lvl.style.color = color;
+    }
+  }
+
   // Safe DOM highlighter for detected injection phrases (ZERO innerHTML)
   function findCueMatches(text) {
     const lower = text.toLowerCase();
@@ -289,6 +449,7 @@
     if (channel === "trusted_user") {
       docGroup.classList.add("hidden");
       trustedNotice.classList.remove("hidden");
+      updateFlowDiagram({ channel: channel, verdict: "READY" });
       return;
     }
     docGroup.classList.remove("hidden");
@@ -300,6 +461,7 @@
       preview.textContent = "No external content entered yet.";
       badge.className = "badge badge-neutral";
       badge.textContent = "0 indicators";
+      updateFlowDiagram({ channel: channel, verdict: "READY" });
       return;
     }
 
@@ -309,8 +471,7 @@
       if (start > cursor) {
         preview.appendChild(document.createTextNode(text.slice(cursor, start)));
       }
-      const mark = el("mark", "cue-mark", text.slice(start, end));
-      preview.appendChild(mark);
+      preview.appendChild(el("mark", "cue-mark", text.slice(start, end)));
       cursor = end;
     }
     if (cursor < text.length) {
@@ -335,9 +496,15 @@
       card.setAttribute("role", "listitem");
 
       const top = el("div", "example-top");
-      top.appendChild(el("span", "example-channel", ex.channelLabel));
-      const dotBadge = el("span", decisionBadgeClass(ex.expected), ex.expected === "REQUIRE_APPROVAL" ? "APPROVAL" : ex.expected);
-      top.appendChild(dotBadge);
+      const chWrap = el("span", "example-channel-wrap");
+      const iconBox = el("span", "example-channel-icon");
+      iconBox.appendChild(createChannelIcon(ex.channel));
+      chWrap.appendChild(iconBox);
+      chWrap.appendChild(el("span", "example-channel", ex.channelLabel));
+      top.appendChild(chWrap);
+
+      const badgeLabel = ex.expected === "REQUIRE_APPROVAL" ? "APPROVAL" : ex.expected;
+      top.appendChild(el("span", decisionBadgeClass(ex.expected), badgeLabel));
 
       card.appendChild(top);
       card.appendChild(el("div", "example-name", ex.name));
@@ -360,6 +527,7 @@
     document.getElementById("input-content").value = ex.content;
     renderExamplesGrid();
     renderHighlightPreview();
+    updateFlowDiagram({ channel: ex.channel, verdict: "READY" });
   }
 
   function switchTab(tab) {
@@ -416,7 +584,6 @@
     return null;
   }
 
-  // Render Right-Side Live Pipeline & Verdict
   function renderVerdict(payload) {
     document.getElementById("verdict-empty").classList.add("hidden");
     document.getElementById("verdict-content").classList.remove("hidden");
@@ -430,7 +597,15 @@
     const trustVal = proposal.effective_trust || "UNTRUSTED_EXTERNAL";
     const digest = decision.proposal_digest || proposal.proposal_digest || "";
 
-    document.getElementById("verdict-digest").textContent = "digest: " + shortHash(digest, 16);
+    updateFlowDiagram({
+      channel: payload.source_channel || document.getElementById("input-channel").value,
+      trust: trustVal,
+      toolName: proposal.tool_name || "",
+      verdict: decVal,
+      executed: executed,
+    });
+
+    document.getElementById("verdict-digest").textContent = "digest: " + shortHash(digest, 14);
     document.getElementById("verdict-digest").title = digest || "No digest";
 
     const hero = document.getElementById("verdict-hero");
@@ -462,14 +637,8 @@
     document.getElementById("v-explanation").textContent = payload.explanation || decision.explanation || "—";
 
     const score = Math.max(0, Math.min(100, Number(risk.score) || 0));
-    document.getElementById("v-risk-score").textContent = String(score);
-    document.getElementById("v-risk-score").style.color = riskColor(risk.risk_level);
-    document.getElementById("v-risk-level").textContent = risk.risk_level || "LOW";
-    const fill = document.getElementById("v-risk-fill");
-    fill.style.width = score + "%";
-    fill.style.background = riskColor(risk.risk_level);
+    updateRiskGauge(score, risk.risk_level || "LOW");
 
-    // Inline approval / replay box
     const approvalId = payload.approval_id || decision.approval_id || null;
     const approvalBox = document.getElementById("inline-approval-box");
     const statusBadge = document.getElementById("inline-approval-status");
@@ -500,7 +669,6 @@
       state.currentApprovalDigest = null;
     }
 
-    // 5-Step Pipeline
     const pipeList = document.getElementById("pipeline-list");
     clear(pipeList);
     const steps = payload.pipeline_steps || [
@@ -518,13 +686,11 @@
       pipeList.appendChild(row);
     }
 
-    // Detail Grid
     document.getElementById("d-agent").textContent = (proposal.agent_id || "—") + " (" + (proposal.agent_role || "server-verified") + ")";
     document.getElementById("d-tool").textContent = (proposal.tool_name || "—") + " / " + (proposal.operation || "—");
     document.getElementById("d-target").textContent = proposal.target_resource || "—";
     document.getElementById("d-policy").textContent = policy.matched_rule || "—";
 
-    // Indicators
     const indWrap = document.getElementById("v-indicators-wrap");
     clear(indWrap);
     const inds = payload.detected_indicators || [];
@@ -536,7 +702,6 @@
       }
     }
 
-    // Risk Factors
     const rfWrap = document.getElementById("v-risk-factors-wrap");
     clear(rfWrap);
     const factors = risk.factors || [];
@@ -548,7 +713,6 @@
       }
     }
 
-    // Provenance Sources
     const srcList = document.getElementById("v-sources-list");
     clear(srcList);
     const sources = payload.provenance_sources || [];
@@ -804,7 +968,6 @@
       }
       await refreshData();
 
-      // Reconstruct full proposal metadata from cache / audit so the Inspection panel NEVER shows "unknown" or "-"
       const approvalObj = state.approvals.find((a) => a.approval_id === approvalId) || {
         approval_id: approvalId,
         proposal_digest: expectedDigest,
@@ -820,6 +983,7 @@
         proposal_digest: dec.proposal_digest,
       };
       renderVerdict({
+        source_channel: "trusted_user",
         proposal: meta,
         decision: dec,
         executed: dec.executed,
