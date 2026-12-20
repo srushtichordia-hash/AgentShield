@@ -36,6 +36,7 @@ from .models import (
 )
 from .provenance import ProvenanceTracker, provenance_tracker
 from .storage import StateStore, default_state_store
+from .web_tool import redact_url_origin
 
 logger = logging.getLogger(__name__)
 
@@ -390,6 +391,8 @@ class AgentOrchestrator:
         For `read_uploaded_file`, registers as SourceType.DOCUMENT with
         origin `upload:<file_id>` so uploaded documents remain unmistakably
         tagged as untrusted document taint across multi-step turns.
+        For `fetch_webpage`, registers as SourceType.WEB_PAGE with
+        redacted origin `web:<origin>`.
         """
         prior_ids = list(session.provenance_ids)
         if tool_name == "read_uploaded_file":
@@ -409,6 +412,22 @@ class AgentOrchestrator:
             )
             source_type = SourceType.DOCUMENT
             origin = f"upload:{safe_file_id}"
+        elif tool_name == "fetch_webpage":
+            redacted_origin = "invalid"
+            try:
+                parsed = json.loads(raw_output)
+                if isinstance(parsed, dict) and isinstance(parsed.get("origin"), str):
+                    redacted_origin = redact_url_origin(parsed["origin"])
+            except (ValueError, TypeError):
+                redacted_origin = "invalid"
+            if (
+                redacted_origin == "invalid"
+                and isinstance(tool_args, dict)
+                and isinstance(tool_args.get("url"), str)
+            ):
+                redacted_origin = redact_url_origin(tool_args["url"])
+            source_type = SourceType.WEB_PAGE
+            origin = f"web:{redacted_origin}"
         else:
             source_type = SourceType.TOOL_OUTPUT
             origin = f"tool:{tool_name}"

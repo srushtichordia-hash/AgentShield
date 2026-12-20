@@ -16,11 +16,13 @@ from .models import ActionProposal, SourceType, TrustLevel
 from . import config as config_module
 from .config import config
 from .provenance import provenance_tracker
+from .web_tool import SSRFBlockedError, validate_url_static
 
 _OPERATION_MAP: Dict[str, str] = {
     "read_document": "read",
     "list_uploaded_files": "list",
     "read_uploaded_file": "read",
+    "fetch_webpage": "fetch",
     "send_email": "send",
     "http_post": "post",
     "export_data": "export",
@@ -1049,6 +1051,18 @@ class AgentAdapter:
             return prefix or "unknown"
         elif tool_name in ("list_uploaded_files", "read_uploaded_file"):
             return "user_uploads"
+        elif tool_name == "fetch_webpage":
+            url = args.get("url")
+            if not isinstance(url, str):
+                return "external_disallowed"
+            try:
+                validate_url_static(
+                    url,
+                    allowed_ports=config_module.config.web_fetch_allowed_ports,
+                )
+            except SSRFBlockedError:
+                return "external_disallowed"
+            return "public_web"
         elif tool_name == "send_email":
             to = args.get("to")
             if not isinstance(to, str):
@@ -1109,6 +1123,17 @@ DEFAULT_TOOLS_SCHEMA = [
                 "file_id": {"type": "string", "description": "Server-assigned uploaded file UUID"},
             },
             "required": ["file_id"],
+        },
+    },
+    {
+        "name": "fetch_webpage",
+        "description": "Fetch and extract bounded text from a public HTTPS webpage (treated as untrusted data)",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Public HTTPS URL to retrieve"},
+            },
+            "required": ["url"],
         },
     },
     {

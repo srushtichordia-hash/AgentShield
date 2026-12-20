@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 from . import config as config_module
 from . import file_store as file_store_module
 from . import storage as storage_module
+from . import web_tool
 from .file_store import validate_and_extract_upload
 from .models import TrustLevel
 
@@ -297,6 +298,41 @@ def read_uploaded_file(
     )
 
 
+def fetch_webpage(
+    capability_token: str,
+    proposal_digest: str,
+    url: str,
+) -> str:
+    """Fetch and extract bounded plain text from a validated public HTTPS webpage.
+
+    Logs only redacted metadata (origin, status_code, bytes_read) and never
+    raw URLs with query tokens or fetched page bodies.
+    """
+    _require_capability(capability_token, proposal_digest, "fetch_webpage")
+    fetched = web_tool.fetch_webpage_safe(url)
+    _tool_registry.log_execution(
+        "fetch_webpage",
+        {
+            "origin": fetched.final_origin,
+            "status_code": fetched.status_code,
+            "bytes_read": fetched.bytes_read,
+        },
+        capability_token,
+        executed=True,
+        result=f"fetched:{fetched.bytes_read} bytes",
+    )
+    return json.dumps(
+        {
+            "origin": fetched.final_origin,
+            "status_code": fetched.status_code,
+            "content_type": fetched.content_type,
+            "truncated": fetched.truncated,
+            "content": fetched.extracted_text,
+        },
+        separators=(",", ":"),
+    )
+
+
 def send_email(
     capability_token: str,
     proposal_digest: str,
@@ -471,6 +507,7 @@ __all__ = [
     "read_document",
     "list_uploaded_files",
     "read_uploaded_file",
+    "fetch_webpage",
     "send_email",
     "http_post",
     "export_data",

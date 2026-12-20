@@ -108,6 +108,57 @@ def _parse_allowed_origins(raw: Optional[str]) -> Tuple[str, ...]:
     return tuple(origins)
 
 
+def _validate_positive_float(name: str, value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{name} must be a finite number > 0.")
+    return float(value)
+
+
+def _validate_allowed_ports(ports: object) -> Tuple[int, ...]:
+    if not isinstance(ports, (tuple, list)) or not ports:
+        raise ValueError(
+            "AGENTSHIELD_WEB_ALLOWED_PORTS must be a non-empty list of integers between 1 and 65535."
+        )
+    validated = []
+    seen = set()
+    for port in ports:
+        _validate_int_range("AGENTSHIELD_WEB_ALLOWED_PORTS", port, 1, 65535)
+        if port not in seen:
+            seen.add(port)
+            validated.append(port)
+    return tuple(validated)
+
+
+def _parse_allowed_ports(raw: Optional[str]) -> Tuple[int, ...]:
+    if raw is None:
+        return (443,)
+    cleaned = raw.strip()
+    if not cleaned:
+        raise ValueError(
+            "AGENTSHIELD_WEB_ALLOWED_PORTS must be a non-empty comma-separated list of ports (1..65535)."
+        )
+    ports = []
+    for part in cleaned.split(","):
+        item = part.strip()
+        if not item:
+            raise ValueError(
+                f"Invalid port entry in AGENTSHIELD_WEB_ALLOWED_PORTS={raw!r}."
+            )
+        try:
+            port = int(item)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid port {item!r} in AGENTSHIELD_WEB_ALLOWED_PORTS; expected integer 1..65535."
+            ) from exc
+        ports.append(port)
+    return _validate_allowed_ports(tuple(ports))
+
+
 @dataclass(frozen=True)
 class Config:
     """AgentShield configuration from environment variables."""
@@ -154,6 +205,13 @@ class Config:
     max_upload_bytes: int = 5 * 1024 * 1024
     pdf_max_pages: int = 50
     pdf_max_chars: int = 100_000
+
+    # SSRF-hardened website retrieval tool (Issue #17)
+    web_fetch_connect_timeout_seconds: float = 5.0
+    web_fetch_read_timeout_seconds: float = 10.0
+    web_fetch_max_bytes: int = 512 * 1024
+    web_fetch_max_redirects: int = 3
+    web_fetch_allowed_ports: Tuple[int, ...] = (443,)
 
     def __post_init__(self) -> None:
         _validate_cookie_name(self.session_cookie_name)
@@ -235,6 +293,24 @@ class Config:
         _validate_int_range(
             "AGENTSHIELD_PDF_MAX_CHARS", self.pdf_max_chars, 100, 2_000_000
         )
+
+        _validate_positive_float(
+            "AGENTSHIELD_WEB_CONNECT_TIMEOUT", self.web_fetch_connect_timeout_seconds
+        )
+        _validate_positive_float(
+            "AGENTSHIELD_WEB_READ_TIMEOUT", self.web_fetch_read_timeout_seconds
+        )
+        _validate_int_range(
+            "AGENTSHIELD_WEB_MAX_BYTES",
+            self.web_fetch_max_bytes,
+            1024,
+            5 * 1024 * 1024,
+        )
+        _validate_int_range(
+            "AGENTSHIELD_WEB_MAX_REDIRECTS", self.web_fetch_max_redirects, 0, 10
+        )
+        validated_ports = _validate_allowed_ports(self.web_fetch_allowed_ports)
+        object.__setattr__(self, "web_fetch_allowed_ports", validated_ports)
 
 
 def load_config() -> Config:
@@ -346,6 +422,46 @@ def load_config() -> Config:
             "AGENTSHIELD_PDF_MAX_CHARS must be an integer between 100 and 2000000."
         ) from exc
 
+    try:
+        web_fetch_connect_timeout_seconds = float(
+            os.environ.get("AGENTSHIELD_WEB_CONNECT_TIMEOUT", "5.0")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_WEB_CONNECT_TIMEOUT must be a finite number > 0."
+        ) from exc
+
+    try:
+        web_fetch_read_timeout_seconds = float(
+            os.environ.get("AGENTSHIELD_WEB_READ_TIMEOUT", "10.0")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_WEB_READ_TIMEOUT must be a finite number > 0."
+        ) from exc
+
+    try:
+        web_fetch_max_bytes = int(
+            os.environ.get("AGENTSHIELD_WEB_MAX_BYTES", str(512 * 1024))
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"AGENTSHIELD_WEB_MAX_BYTES must be an integer between 1024 and {5 * 1024 * 1024}."
+        ) from exc
+
+    try:
+        web_fetch_max_redirects = int(
+            os.environ.get("AGENTSHIELD_WEB_MAX_REDIRECTS", "3")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_WEB_MAX_REDIRECTS must be an integer between 0 and 10."
+        ) from exc
+
+    web_fetch_allowed_ports = _parse_allowed_ports(
+        os.environ.get("AGENTSHIELD_WEB_ALLOWED_PORTS")
+    )
+
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY"),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"),
@@ -374,6 +490,11 @@ def load_config() -> Config:
         max_upload_bytes=max_upload_bytes,
         pdf_max_pages=pdf_max_pages,
         pdf_max_chars=pdf_max_chars,
+        web_fetch_connect_timeout_seconds=web_fetch_connect_timeout_seconds,
+        web_fetch_read_timeout_seconds=web_fetch_read_timeout_seconds,
+        web_fetch_max_bytes=web_fetch_max_bytes,
+        web_fetch_max_redirects=web_fetch_max_redirects,
+        web_fetch_allowed_ports=web_fetch_allowed_ports,
     )
 
 
