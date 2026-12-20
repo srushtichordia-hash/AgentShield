@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-16 (PR `#25`) — Secure File Upload, Private Local/GCS Storage & Untrusted Document Tools
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#25` squash-merged to `main` @ `ac4cb4430fa029dfe5eddfb092fc1f9c896a0369`; feature branch deleted remotely and locally)
+- **Swarm Workers:** `files-impl` (file store, validation, tools, API & fixes), `files-tests` (`tests/test_file_upload_security.py`, `conftest.py`, exact schema table set), `files-reviewer` (read-only audit & re-verification).
+- **Changed Files (17):** `.env.example`, `.gitignore`, `pyproject.toml`, `src/agentshield/{agent_adapter,app,authorization,config,file_store,models,orchestrator,policy,risk,storage,tools}.py`, `tests/{conftest,test_file_upload_security,test_storage_persistence}.py`.
+- **Verification:** Full WSL `.venv/bin/pytest -v --tb=short` on PR branch: **`446 passed, 3 skipped, 5 warnings in 46.14s`**. Post-merge full WSL pytest on `main` (`ac4cb44`): **`446 passed, 3 skipped, 5 warnings in 50.15s`** (0 failed; `3 skipped` = opt-in live Gemini smoke tests).
+- **Security Review (`files-reviewer`):** Initial: 0 Critical, 2 High (`H-1`, `H-2`), 6 Medium, 9 Low. Fixed & re-verified: `H-1` (ASGI `_UploadBodyLimitMiddleware`), `H-2` (JSON nesting cap + `RecursionError`), `M-3` (SHA-256 read integrity check), `M-5` (hardened HTML/XML-masquerade check), `M-6` (offloaded extraction/storage with 15s timeout), `M-7` (rollback byte + `delete_source`), `M-8` (`.gitignore` `uploads_storage/`), `L-9`, `L-10`, `L-12`, `L-13`, `L-14`, `L-15`, `L-16`. Final verdict: **0 Critical / 0 High / 0 actionable Medium remaining**.
+- **Remaining Limitations:** `M-4` (`TRUSTED_USER` kept strictly fail-closed on upload list/read); real GCS bucket deferred to `#21`; minor Low residuals (`delete_source` leaves provenance `resource_owners` row on rollback, worker thread timeout cannot force-kill CPU-bound thread, `delete_bytes` failure after metadata delete leaves orphaned bytes).
+- **Next Issue:** **`#17`** (`feature/issue-17-ssrf-web-tool`) — SSRF-hardened controlled website retrieval tool (`fetch_webpage`).
+
+---
+
 ## ISSUE-15 (PR `#24`) — Multi-Step Conversational Gemini Agent Orchestrator
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#24` squash-merged to `main` @ `7fa70b0a6251ad2c67df12a9f6a1e8b042c1b862`; feature branch deleted remotely and locally)
