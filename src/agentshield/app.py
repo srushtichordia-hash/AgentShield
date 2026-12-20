@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,6 +28,9 @@ from .models import (
     ChatSession,
     DecisionType,
     DemoScenarioInput,
+    EmailDraftPublic,
+    EmailDraftRecord,
+    EmailDraftStatus,
     OrchestratorTurnResult,
     RiskLevel,
     SessionRecord,
@@ -41,8 +44,15 @@ from .models import (
 import hashlib
 import uuid
 from . import config as config_module
+from . import email_tool as email_tool_module
 from . import file_store as file_store_module
 from . import storage as storage_module
+from .email_tool import (
+    EmailValidationError,
+    check_recipient_allowlist,
+    is_allowlisted_recipient,
+    validate_email_fields,
+)
 from .file_store import (
     UploadTooLargeError,
     UploadValidationError,
@@ -167,6 +177,78 @@ def _uploaded_file_to_public(record: UploadedFileRecord) -> UploadedFilePublic:
         truncated=record.truncated,
         created_at=record.created_at,
     )
+
+
+class EmailDraftListResponse(BaseModel):
+    """Response for owner-scoped email drafts plus honest adapter status."""
+    model_config = ConfigDict(extra="forbid")
+
+    drafts: List[EmailDraftPublic]
+    email_backend: str
+    simulated: bool
+
+
+class EmailDraftUpdateInput(BaseModel):
+    """Input for updating an email draft while in DRAFT status."""
+    model_config = ConfigDict(extra="forbid")
+
+    to: Optional[str] = Field(default=None, max_length=254)
+    subject: Optional[str] = Field(default=None, max_length=200)
+    body: Optional[str] = Field(default=None, max_length=50_000)
+
+
+class EmailDraftDeleteResponse(BaseModel):
+    """Response for deleting an email draft."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    draft_id: str
+
+
+class DraftSendRequestInput(BaseModel):
+    """Optional body for requesting send approval of a reviewed email draft."""
+    model_config = ConfigDict(extra="forbid")
+
+    acknowledge_untrusted_origin: bool = False
+
+
+class DraftSendRequestResponse(BaseModel):
+    """Response for requesting approval-gated send of a reviewed email draft."""
+    model_config = ConfigDict(extra="forbid")
+
+    draft: EmailDraftPublic
+    approval: Optional[ApprovalRequest] = None
+    decision: AuthorizationDecision
+    email_backend: str
+    simulated: bool
+
+
+def _draft_to_public(record: EmailDraftRecord) -> EmailDraftPublic:
+    return EmailDraftPublic(
+        draft_id=record.draft_id,
+        chat_session_id=record.chat_session_id,
+        to=record.to,
+        subject=record.subject,
+        body=record.body,
+        provenance_ids=list(record.provenance_ids),
+        effective_trust=record.effective_trust,
+        status=record.status,
+        approval_id=record.approval_id,
+        proposal_digest=record.proposal_digest,
+        sent_at=record.sent_at,
+        created_at=record.created_at,
+        updated_at=record.updated_at,
+    )
+
+
+def _get_email_adapter_status() -> tuple[str, bool]:
+    """Return honest (provider_name, simulated) without leaking secrets or crashing."""
+    try:
+        adapter = email_tool_module.get_email_adapter()
+        return adapter.provider_name, bool(adapter.is_simulated)
+    except Exception:
+        backend = config_module.config.email_backend
+        return backend, backend == "sandbox"
 
 
 class ChatSessionCreateInput(BaseModel):
@@ -1257,6 +1339,307 @@ async def delete_file_endpoint(
         logger.error("Failed to write redacted file_deleted audit event")
 
     return UploadedFileDeleteResponse(status="deleted", file_id=file_id)
+
+
+# ============================================================================
+# Safe Email Draft Endpoints (Issue #18)
+# ============================================================================
+
+@app.get("/api/drafts", response_model=EmailDraftListResponse)
+async def list_drafts(
+    limit: int = Query(100, ge=1, le=200),
+    auth: AuthContext = Depends(require_auth),
+) -> EmailDraftListResponse:
+    """List email drafts owned by the authenticated user."""
+    records = storage_module.default_state_store.list_email_drafts(
+        owner_user_id=auth.user_id,
+        limit=limit,
+    )
+    backend_name, simulated = _get_email_adapter_status()
+    return EmailDraftListResponse(
+        drafts=[_draft_to_public(rec) for rec in records],
+        email_backend=backend_name,
+        simulated=simulated,
+    )
+
+
+@app.get("/api/drafts/{draft_id}", response_model=EmailDraftPublic)
+async def get_draft(
+    draft_id: str,
+    auth: AuthContext = Depends(require_auth),
+) -> EmailDraftPublic:
+    """Fetch a single owner-verified email draft."""
+    record = storage_module.default_state_store.get_email_draft(draft_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Email draft not found")
+    auth_service.enforce_ownership(auth, record.owner_user_id, "email_draft", draft_id)
+    return _draft_to_public(record)
+
+
+@app.patch("/api/drafts/{draft_id}", response_model=EmailDraftPublic)
+async def update_draft(
+    draft_id: str,
+    input_data: EmailDraftUpdateInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> EmailDraftPublic:
+    """Edit draft fields strictly while status is DRAFT."""
+    record = storage_module.default_state_store.get_email_draft(draft_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Email draft not found")
+    auth_service.enforce_ownership(auth, record.owner_user_id, "email_draft", draft_id)
+    if record.status != EmailDraftStatus.DRAFT:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot edit email draft in status {record.status.value}",
+        )
+
+    candidate_to = input_data.to if input_data.to is not None else record.to
+    candidate_subject = input_data.subject if input_data.subject is not None else record.subject
+    candidate_body = input_data.body if input_data.body is not None else record.body
+    try:
+        normalized_to, valid_subject, valid_body = validate_email_fields(
+            candidate_to,
+            candidate_subject,
+            candidate_body,
+        )
+    except EmailValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    ok, updated, reason = storage_module.default_state_store.update_email_draft(
+        draft_id,
+        expected_status=EmailDraftStatus.DRAFT,
+        new_status=EmailDraftStatus.DRAFT,
+        to=normalized_to if input_data.to is not None else None,
+        subject=valid_subject if input_data.subject is not None else None,
+        body=valid_body if input_data.body is not None else None,
+    )
+    if not ok or updated is None:
+        if reason == "draft_not_found":
+            raise HTTPException(status_code=404, detail="Email draft not found")
+        raise HTTPException(status_code=409, detail="Email draft cannot be edited in its current state")
+    return _draft_to_public(updated)
+
+
+@app.delete("/api/drafts/{draft_id}", response_model=EmailDraftDeleteResponse)
+async def delete_draft(
+    draft_id: str,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> EmailDraftDeleteResponse:
+    """Delete an owner-verified email draft strictly while status is DRAFT."""
+    record = storage_module.default_state_store.get_email_draft(draft_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Email draft not found")
+    auth_service.enforce_ownership(auth, record.owner_user_id, "email_draft", draft_id)
+    if record.status != EmailDraftStatus.DRAFT:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete email draft in status {record.status.value}",
+        )
+
+    deleted = storage_module.default_state_store.delete_email_draft(draft_id)
+    if not deleted:
+        refreshed = storage_module.default_state_store.get_email_draft(draft_id)
+        if refreshed is None:
+            raise HTTPException(status_code=404, detail="Email draft not found")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete email draft in status {refreshed.status.value}",
+        )
+    return EmailDraftDeleteResponse(status="deleted", draft_id=draft_id)
+
+
+@app.post("/api/drafts/{draft_id}/request-send", response_model=DraftSendRequestResponse)
+async def request_draft_send(
+    draft_id: str,
+    input_data: Optional[DraftSendRequestInput] = Body(default=None),
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> DraftSendRequestResponse:
+    """Atomically lock a reviewed draft and submit an approval-gated send_email proposal."""
+    record = storage_module.default_state_store.get_email_draft(draft_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Email draft not found")
+    auth_service.enforce_ownership(auth, record.owner_user_id, "email_draft", draft_id)
+    if record.status != EmailDraftStatus.DRAFT:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot request send for email draft in status {record.status.value}",
+        )
+
+    acknowledge_untrusted = bool(
+        input_data.acknowledge_untrusted_origin if input_data is not None else False
+    )
+    if record.effective_trust == TrustLevel.UNTRUSTED_EXTERNAL and not acknowledge_untrusted:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit acknowledgement required to request sending a draft derived from untrusted content.",
+        )
+
+    # Validate fields and configured allowlist BEFORE transitioning draft state
+    try:
+        normalized_to, valid_subject, valid_body = validate_email_fields(
+            record.to,
+            record.subject,
+            record.body,
+        )
+        check_recipient_allowlist(
+            normalized_to,
+            config_module.config.email_recipient_allowlist,
+        )
+    except EmailValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Atomically claim DRAFT -> PENDING_APPROVAL first to prevent concurrent double request-send
+    claimed, locked_draft, claim_reason = storage_module.default_state_store.update_email_draft(
+        draft_id,
+        expected_status=EmailDraftStatus.DRAFT,
+        new_status=EmailDraftStatus.PENDING_APPROVAL,
+    )
+    if not claimed or locked_draft is None:
+        if claim_reason == "draft_not_found":
+            raise HTTPException(status_code=404, detail="Email draft not found")
+        raise HTTPException(
+            status_code=409,
+            detail="Email draft is not in DRAFT status",
+        )
+
+    backend_name, simulated = _get_email_adapter_status()
+
+    try:
+        setup_demo_agents()
+        if not authorization_layer.is_known_agent(auth.agent_id):
+            raise PermissionError("Unknown agent")
+        server_role = authorization_layer.get_agent_role(auth.agent_id)
+        if not server_role or server_role != auth.agent_role:
+            raise PermissionError("Agent role mismatch")
+
+        canonical_review_bytes = json.dumps(
+            {
+                "draft_id": draft_id,
+                "to": normalized_to,
+                "subject": valid_subject,
+                "body": valid_body,
+                "origin_effective_trust": record.effective_trust.value,
+                "origin_provenance_ids": sorted(record.provenance_ids),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        review_source = provenance_tracker.register_source(
+            source_type=SourceType.USER_INPUT,
+            origin=f"user:draft_review:{draft_id}",
+            content=canonical_review_bytes,
+            trust_level=TrustLevel.TRUSTED_USER,
+            contributing_sources=list(record.provenance_ids),
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
+
+        origin_note = (
+            f"origin_effective_trust={record.effective_trust.value} "
+            f"origin_provenance_count={len(record.provenance_ids)}"
+        )
+        if record.effective_trust == TrustLevel.UNTRUSTED_EXTERNAL:
+            origin_note = f"{origin_note} untrusted_origin_acknowledged=true"
+
+        domain = normalized_to.rsplit("@", 1)[1]
+        if domain in {"company.com", "internal.com"} or is_allowlisted_recipient(
+            normalized_to,
+            config_module.config.email_recipient_allowlist,
+        ):
+            target_resource = "approved_contacts"
+        else:
+            target_resource = "reviewed_external"
+
+        proposal = ActionProposal(
+            call_id=str(uuid.uuid4()),
+            agent_id=auth.agent_id,
+            agent_role=server_role,
+            tool_name="send_email",
+            operation="send",
+            target_resource=target_resource,
+            arguments={
+                "to": normalized_to,
+                "subject": valid_subject,
+                "body": valid_body,
+            },
+            provenance_ids=[review_source.source_id],
+            effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,  # Recomputed by AuthorizationLayer
+        )
+
+        _canonical, decision = authorization_layer.evaluate_proposal_with_canonical(
+            proposal,
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+            _trusted_draft_review=True,
+            _origin_provenance_note=origin_note,
+        )
+    except PermissionError as exc:
+        storage_module.default_state_store.update_email_draft(
+            draft_id,
+            expected_status=EmailDraftStatus.PENDING_APPROVAL,
+            new_status=EmailDraftStatus.DRAFT,
+            clear_approval=True,
+        )
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        storage_module.default_state_store.update_email_draft(
+            draft_id,
+            expected_status=EmailDraftStatus.PENDING_APPROVAL,
+            new_status=EmailDraftStatus.DRAFT,
+            clear_approval=True,
+        )
+        logger.error("Draft send request evaluation failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Failed to submit draft for approval")
+
+    if decision.decision != DecisionType.REQUIRE_APPROVAL or not decision.approval_id:
+        _ok, rolled_back, _reason = storage_module.default_state_store.update_email_draft(
+            draft_id,
+            expected_status=EmailDraftStatus.PENDING_APPROVAL,
+            new_status=EmailDraftStatus.DRAFT,
+            clear_approval=True,
+        )
+        return DraftSendRequestResponse(
+            draft=_draft_to_public(rolled_back or locked_draft),
+            approval=None,
+            decision=decision,
+            email_backend=backend_name,
+            simulated=simulated,
+        )
+
+    try:
+        ok_bind, bound_draft, _bind_reason = storage_module.default_state_store.update_email_draft(
+            draft_id,
+            expected_status=EmailDraftStatus.PENDING_APPROVAL,
+            new_status=EmailDraftStatus.PENDING_APPROVAL,
+            approval_id=decision.approval_id,
+            proposal_digest=decision.proposal_digest,
+        )
+    except Exception as bind_exc:
+        storage_module.default_state_store.update_email_draft(
+            draft_id,
+            expected_status=EmailDraftStatus.PENDING_APPROVAL,
+            new_status=EmailDraftStatus.DRAFT,
+            clear_approval=True,
+        )
+        logger.error("Draft approval binding failed (%s)", type(bind_exc).__name__)
+        raise HTTPException(status_code=500, detail="Failed to bind approval to draft")
+    if not ok_bind or bound_draft is None:
+        storage_module.default_state_store.update_email_draft(
+            draft_id,
+            expected_status=EmailDraftStatus.PENDING_APPROVAL,
+            new_status=EmailDraftStatus.DRAFT,
+            clear_approval=True,
+        )
+        raise HTTPException(status_code=409, detail="Failed to bind approval to draft")
+
+    approval = authorization_layer.get_approval(decision.approval_id)
+    return DraftSendRequestResponse(
+        draft=_draft_to_public(bound_draft),
+        approval=approval,
+        decision=decision,
+        email_backend=backend_name,
+        simulated=simulated,
+    )
 
 
 # ============================================================================

@@ -2,10 +2,16 @@
 
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Tuple
 from urllib.parse import urlparse
+
+from .email_tool import (
+    EmailValidationError,
+    normalize_allowlist_entries,
+    validate_email_address,
+)
 
 _STATIC_DIR = (Path(__file__).parent / "static").resolve()
 
@@ -164,7 +170,7 @@ class Config:
     """AgentShield configuration from environment variables."""
 
     # Gemini API
-    gemini_api_key: Optional[str] = None
+    gemini_api_key: Optional[str] = field(default=None, repr=False)
     gemini_model: str = "gemini-4-hydrogen"
     gemini_store_interactions: bool = False
 
@@ -212,6 +218,17 @@ class Config:
     web_fetch_max_bytes: int = 512 * 1024
     web_fetch_max_redirects: int = 3
     web_fetch_allowed_ports: Tuple[int, ...] = (443,)
+
+    # Safe email drafting & approval-gated sending (Issue #18)
+    email_backend: str = "sandbox"
+    email_recipient_allowlist: Tuple[str, ...] = ()
+    email_from: Optional[str] = None
+    smtp_host: Optional[str] = None
+    smtp_port: int = 587
+    smtp_username: Optional[str] = None
+    smtp_password: Optional[str] = field(default=None, repr=False)
+    smtp_use_tls: bool = True
+    smtp_timeout_seconds: float = 10.0
 
     def __post_init__(self) -> None:
         _validate_cookie_name(self.session_cookie_name)
@@ -311,6 +328,72 @@ class Config:
         )
         validated_ports = _validate_allowed_ports(self.web_fetch_allowed_ports)
         object.__setattr__(self, "web_fetch_allowed_ports", validated_ports)
+
+        if not isinstance(self.email_backend, str):
+            raise ValueError(
+                "Invalid AGENTSHIELD_EMAIL_BACKEND; expected 'sandbox' or 'smtp'."
+            )
+        email_backend = self.email_backend.strip().lower()
+        if email_backend not in ("sandbox", "smtp"):
+            raise ValueError(
+                f"Invalid AGENTSHIELD_EMAIL_BACKEND={self.email_backend!r}; expected 'sandbox' or 'smtp'."
+            )
+        object.__setattr__(self, "email_backend", email_backend)
+
+        try:
+            normalized_allowlist = normalize_allowlist_entries(self.email_recipient_allowlist)
+        except EmailValidationError as exc:
+            raise ValueError(f"Invalid AGENTSHIELD_EMAIL_ALLOWLIST: {exc}") from exc
+        object.__setattr__(self, "email_recipient_allowlist", normalized_allowlist)
+
+        email_from = self.email_from
+        if email_from is not None:
+            if not isinstance(email_from, str):
+                raise ValueError("AGENTSHIELD_EMAIL_FROM must be a string.")
+            if email_from == "":
+                email_from = None
+            else:
+                try:
+                    email_from = validate_email_address(email_from)
+                except EmailValidationError as exc:
+                    raise ValueError(f"Invalid AGENTSHIELD_EMAIL_FROM: {exc}") from exc
+        object.__setattr__(self, "email_from", email_from)
+
+        smtp_host = self.smtp_host
+        if smtp_host is not None:
+            if not isinstance(smtp_host, str):
+                raise ValueError("AGENTSHIELD_SMTP_HOST must be a string.")
+            if smtp_host == "":
+                smtp_host = None
+            elif any(
+                ord(ch) < 0x20
+                or ord(ch) == 0x7F
+                or (0x80 <= ord(ch) <= 0x9F)
+                or ch.isspace()
+                or ch in "\u2028\u2029\u0085"
+                for ch in smtp_host
+            ):
+                raise ValueError(
+                    "Invalid AGENTSHIELD_SMTP_HOST; must not contain control or whitespace characters."
+                )
+        object.__setattr__(self, "smtp_host", smtp_host)
+
+        _validate_int_range("AGENTSHIELD_SMTP_PORT", self.smtp_port, 1, 65535)
+        if not isinstance(self.smtp_use_tls, bool):
+            raise ValueError("AGENTSHIELD_SMTP_USE_TLS must be a boolean.")
+        _validate_positive_float(
+            "AGENTSHIELD_SMTP_TIMEOUT_SECONDS", self.smtp_timeout_seconds
+        )
+
+        if email_backend == "smtp":
+            if not email_from:
+                raise ValueError(
+                    "AGENTSHIELD_EMAIL_FROM must be set when AGENTSHIELD_EMAIL_BACKEND='smtp'."
+                )
+            if not smtp_host:
+                raise ValueError(
+                    "AGENTSHIELD_SMTP_HOST must be set when AGENTSHIELD_EMAIL_BACKEND='smtp'."
+                )
 
 
 def load_config() -> Config:
@@ -462,6 +545,46 @@ def load_config() -> Config:
         os.environ.get("AGENTSHIELD_WEB_ALLOWED_PORTS")
     )
 
+    email_backend = os.environ.get("AGENTSHIELD_EMAIL_BACKEND", "sandbox").strip().lower()
+    if email_backend not in ("sandbox", "smtp"):
+        raise ValueError(
+            f"Invalid AGENTSHIELD_EMAIL_BACKEND={email_backend!r}; expected 'sandbox' or 'smtp'."
+        )
+    try:
+        email_recipient_allowlist = normalize_allowlist_entries(
+            os.environ.get("AGENTSHIELD_EMAIL_ALLOWLIST")
+        )
+    except EmailValidationError as exc:
+        raise ValueError(f"Invalid AGENTSHIELD_EMAIL_ALLOWLIST: {exc}") from exc
+
+    raw_email_from = os.environ.get("AGENTSHIELD_EMAIL_FROM")
+    email_from = raw_email_from if raw_email_from else None
+
+    raw_smtp_host = os.environ.get("AGENTSHIELD_SMTP_HOST")
+    smtp_host = raw_smtp_host if raw_smtp_host else None
+
+    try:
+        smtp_port = int(os.environ.get("AGENTSHIELD_SMTP_PORT", "587"))
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_SMTP_PORT must be an integer between 1 and 65535."
+        ) from exc
+
+    raw_smtp_username = os.environ.get("AGENTSHIELD_SMTP_USERNAME")
+    smtp_username = raw_smtp_username if raw_smtp_username else None
+    raw_smtp_password = os.environ.get("AGENTSHIELD_SMTP_PASSWORD")
+    smtp_password = raw_smtp_password if raw_smtp_password else None
+    smtp_use_tls = _parse_bool_env("AGENTSHIELD_SMTP_USE_TLS", True)
+
+    try:
+        smtp_timeout_seconds = float(
+            os.environ.get("AGENTSHIELD_SMTP_TIMEOUT_SECONDS", "10.0")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_SMTP_TIMEOUT_SECONDS must be a finite number > 0."
+        ) from exc
+
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY"),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"),
@@ -495,6 +618,15 @@ def load_config() -> Config:
         web_fetch_max_bytes=web_fetch_max_bytes,
         web_fetch_max_redirects=web_fetch_max_redirects,
         web_fetch_allowed_ports=web_fetch_allowed_ports,
+        email_backend=email_backend,
+        email_recipient_allowlist=email_recipient_allowlist,
+        email_from=email_from,
+        smtp_host=smtp_host,
+        smtp_port=smtp_port,
+        smtp_username=smtp_username,
+        smtp_password=smtp_password,
+        smtp_use_tls=smtp_use_tls,
+        smtp_timeout_seconds=smtp_timeout_seconds,
     )
 
 

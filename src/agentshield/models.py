@@ -477,6 +477,57 @@ class UploadedFilePublic(BaseModel):
     created_at: datetime
 
 
+class EmailDraftStatus(str, Enum):
+    """Lifecycle status of an email draft (Issue #18)."""
+
+    DRAFT = "DRAFT"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    SENT = "SENT"
+    FAILED = "FAILED"
+
+
+class EmailDraftRecord(BaseModel):
+    """Internal persisted record for an owner-bound email draft (Issue #18)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    draft_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    owner_user_id: str
+    owner_session_id: Optional[str] = None
+    chat_session_id: Optional[str] = None
+    to: str
+    subject: str
+    body: str
+    provenance_ids: List[str] = Field(default_factory=list)
+    effective_trust: TrustLevel = TrustLevel.UNTRUSTED_EXTERNAL
+    status: EmailDraftStatus = EmailDraftStatus.DRAFT
+    approval_id: Optional[str] = None
+    proposal_digest: Optional[str] = None
+    sent_at: Optional[datetime] = None
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class EmailDraftPublic(BaseModel):
+    """Public metadata/content view for an email draft (omits owner IDs)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    draft_id: str
+    chat_session_id: Optional[str] = None
+    to: str
+    subject: str
+    body: str
+    provenance_ids: List[str] = Field(default_factory=list)
+    effective_trust: TrustLevel
+    status: EmailDraftStatus
+    approval_id: Optional[str] = None
+    proposal_digest: Optional[str] = None
+    sent_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
 def compute_args_digest(arguments: Dict[str, Any]) -> str:
     """Compute SHA-256 digest of arguments."""
     canonical_json = json.dumps(arguments, sort_keys=True, separators=(",", ":"))

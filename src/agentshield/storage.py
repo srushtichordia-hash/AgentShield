@@ -47,6 +47,8 @@ from .models import (
     AuditRecord,
     ChatMessage,
     ChatSession,
+    EmailDraftRecord,
+    EmailDraftStatus,
     OutboxEntry,
     OutboxStatus,
     SessionRecord,
@@ -93,6 +95,8 @@ _ALLOWED_OUTBOX_ERROR_CODES = frozenset(
         "OSError",
         "IOError",
         "ValidationError",
+        "EmailValidationError",
+        "EmailDeliveryError",
         "LookupError",
         "ArithmeticError",
         # Safe normalized error codes
@@ -315,6 +319,100 @@ def _evaluate_approval_transition(
         updates["reviewed_at"] = reviewed_at
     if note is not None:
         updates["note"] = note
+    updated = existing.model_copy(update=updates)
+    return True, updated, "ok"
+
+
+ALLOWED_EMAIL_DRAFT_TRANSITIONS: Mapping[EmailDraftStatus, frozenset[EmailDraftStatus]] = (
+    MappingProxyType(
+        {
+            EmailDraftStatus.DRAFT: frozenset(
+                {EmailDraftStatus.DRAFT, EmailDraftStatus.PENDING_APPROVAL}
+            ),
+            EmailDraftStatus.PENDING_APPROVAL: frozenset(
+                {
+                    EmailDraftStatus.PENDING_APPROVAL,
+                    EmailDraftStatus.SENT,
+                    EmailDraftStatus.FAILED,
+                    EmailDraftStatus.DRAFT,
+                }
+            ),
+            EmailDraftStatus.SENT: frozenset(),
+            EmailDraftStatus.FAILED: frozenset(),
+        }
+    )
+)
+_TERMINAL_DRAFT_STATUSES = frozenset({EmailDraftStatus.SENT, EmailDraftStatus.FAILED})
+
+
+def _evaluate_email_draft_update(
+    existing: Optional[EmailDraftRecord],
+    *,
+    expected_status: Optional[EmailDraftStatus] = None,
+    new_status: Optional[EmailDraftStatus] = None,
+    to: Optional[str] = None,
+    subject: Optional[str] = None,
+    body: Optional[str] = None,
+    approval_id: Optional[str] = None,
+    clear_approval: bool = False,
+    proposal_digest: Optional[str] = None,
+    sent_at: Optional[datetime] = None,
+) -> Tuple[bool, Optional[EmailDraftRecord], str]:
+    """Shared atomic CAS validation for EmailDraftRecord lifecycle FSM."""
+    if existing is None:
+        return False, None, "draft_not_found"
+    if existing.status in _TERMINAL_DRAFT_STATUSES:
+        return False, existing, "draft_terminal"
+    if expected_status is not None and existing.status != EmailDraftStatus(expected_status):
+        return False, existing, "draft_invalid_state"
+
+    target_status = EmailDraftStatus(new_status) if new_status is not None else existing.status
+    allowed = ALLOWED_EMAIL_DRAFT_TRANSITIONS.get(existing.status, frozenset())
+    if target_status not in allowed:
+        return False, existing, "draft_invalid_transition"
+
+    has_content_edit = to is not None or subject is not None or body is not None
+    if has_content_edit and not (
+        existing.status == EmailDraftStatus.DRAFT and target_status == EmailDraftStatus.DRAFT
+    ):
+        return False, existing, "draft_edit_not_allowed"
+
+    if (
+        existing.status == EmailDraftStatus.PENDING_APPROVAL
+        and target_status == EmailDraftStatus.PENDING_APPROVAL
+    ):
+        if clear_approval:
+            return False, existing, "draft_invalid_transition"
+        if approval_id is not None and existing.approval_id is not None and approval_id != existing.approval_id:
+            return False, existing, "draft_invalid_transition"
+        if (
+            proposal_digest is not None
+            and existing.proposal_digest is not None
+            and not hmac.compare_digest(proposal_digest, existing.proposal_digest)
+        ):
+            return False, existing, "draft_invalid_transition"
+
+    updates: Dict[str, Any] = {
+        "status": target_status,
+        "updated_at": _utc_now(),
+    }
+    if to is not None:
+        updates["to"] = to
+    if subject is not None:
+        updates["subject"] = subject
+    if body is not None:
+        updates["body"] = body
+    if clear_approval:
+        updates["approval_id"] = None
+        updates["proposal_digest"] = None
+    else:
+        if approval_id is not None:
+            updates["approval_id"] = approval_id
+        if proposal_digest is not None:
+            updates["proposal_digest"] = proposal_digest
+    if sent_at is not None:
+        updates["sent_at"] = sent_at
+
     updated = existing.model_copy(update=updates)
     return True, updated, "ok"
 
@@ -731,6 +829,45 @@ class StateStore(ABC):
     @abstractmethod
     def clear_uploaded_files(self) -> None: ...
 
+    # --- Email drafts (Issue #18) ---
+    @abstractmethod
+    def create_email_draft(self, draft: EmailDraftRecord) -> None: ...
+
+    @abstractmethod
+    def get_email_draft(self, draft_id: str) -> Optional[EmailDraftRecord]: ...
+
+    @abstractmethod
+    def get_email_draft_by_approval(
+        self, approval_id: str
+    ) -> Optional[EmailDraftRecord]: ...
+
+    @abstractmethod
+    def list_email_drafts(
+        self, owner_user_id: Optional[str] = None, limit: int = 100
+    ) -> List[EmailDraftRecord]: ...
+
+    @abstractmethod
+    def update_email_draft(
+        self,
+        draft_id: str,
+        *,
+        expected_status: Optional[EmailDraftStatus] = None,
+        new_status: Optional[EmailDraftStatus] = None,
+        to: Optional[str] = None,
+        subject: Optional[str] = None,
+        body: Optional[str] = None,
+        approval_id: Optional[str] = None,
+        clear_approval: bool = False,
+        proposal_digest: Optional[str] = None,
+        sent_at: Optional[datetime] = None,
+    ) -> Tuple[bool, Optional[EmailDraftRecord], str]: ...
+
+    @abstractmethod
+    def delete_email_draft(self, draft_id: str) -> bool: ...
+
+    @abstractmethod
+    def clear_email_drafts(self) -> None: ...
+
     # --- Lifecycle ---
     @abstractmethod
     def close(self) -> None: ...
@@ -894,6 +1031,25 @@ _SQLITE_SCHEMA_STATEMENTS = (
         created_at TEXT NOT NULL,
         record_json TEXT NOT NULL
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS email_drafts (
+        draft_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        approval_id TEXT,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_email_drafts_owner_created
+    ON email_drafts (owner_user_id, created_at)
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_email_drafts_approval
+    ON email_drafts (approval_id)
+    WHERE approval_id IS NOT NULL
     """,
 )
 
@@ -2228,6 +2384,201 @@ class SQLiteStateStore(StateStore):
                 ("uploaded_file",),
             )
 
+    # --- Email drafts (Issue #18) ---
+    def create_email_draft(self, draft: EmailDraftRecord) -> None:
+        if draft.status != EmailDraftStatus.DRAFT:
+            raise ValueError(
+                f"New email draft must start in DRAFT status, got {draft.status.value!r}."
+            )
+        now = _utc_now().isoformat()
+        with self._write_tx() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO email_drafts (
+                        draft_id, owner_user_id, approval_id, status, created_at, payload
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        draft.draft_id,
+                        draft.owner_user_id,
+                        draft.approval_id,
+                        draft.status.value,
+                        draft.created_at.isoformat(),
+                        draft.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Email draft already exists: {draft.draft_id}"
+                ) from exc
+
+            owner_row = conn.execute(
+                """
+                SELECT owner_user_id FROM resource_owners
+                WHERE resource_type = ? AND resource_id = ?
+                """,
+                ("email_draft", draft.draft_id),
+            ).fetchone()
+            if owner_row is not None:
+                if owner_row["owner_user_id"] != draft.owner_user_id:
+                    raise ValueError(
+                        f"Resource (email_draft, {draft.draft_id}) is already owned by a different user."
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO resource_owners (
+                        resource_type, resource_id, owner_user_id, owner_session_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "email_draft",
+                        draft.draft_id,
+                        draft.owner_user_id,
+                        draft.owner_session_id,
+                        now,
+                    ),
+                )
+
+    def get_email_draft(self, draft_id: str) -> Optional[EmailDraftRecord]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT payload FROM email_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return EmailDraftRecord.model_validate_json(row["payload"])
+
+    def get_email_draft_by_approval(
+        self, approval_id: str
+    ) -> Optional[EmailDraftRecord]:
+        if not approval_id:
+            return None
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT payload FROM email_drafts WHERE approval_id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return EmailDraftRecord.model_validate_json(row["payload"])
+
+    def list_email_drafts(
+        self, owner_user_id: Optional[str] = None, limit: int = 100
+    ) -> List[EmailDraftRecord]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            conn = self._ensure_connection()
+            if owner_user_id is None:
+                rows = conn.execute("SELECT payload FROM email_drafts").fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload FROM email_drafts WHERE owner_user_id = ?",
+                    (owner_user_id,),
+                ).fetchall()
+        drafts = [EmailDraftRecord.model_validate_json(r["payload"]) for r in rows]
+        if owner_user_id is not None:
+            drafts = [d for d in drafts if d.owner_user_id == owner_user_id]
+        drafts.sort(key=lambda d: _to_utc_sort_key(d.created_at), reverse=True)
+        return drafts[: int(limit)]
+
+    def update_email_draft(
+        self,
+        draft_id: str,
+        *,
+        expected_status: Optional[EmailDraftStatus] = None,
+        new_status: Optional[EmailDraftStatus] = None,
+        to: Optional[str] = None,
+        subject: Optional[str] = None,
+        body: Optional[str] = None,
+        approval_id: Optional[str] = None,
+        clear_approval: bool = False,
+        proposal_digest: Optional[str] = None,
+        sent_at: Optional[datetime] = None,
+    ) -> Tuple[bool, Optional[EmailDraftRecord], str]:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT payload FROM email_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            existing = (
+                EmailDraftRecord.model_validate_json(row["payload"])
+                if row is not None
+                else None
+            )
+            ok, updated, reason = _evaluate_email_draft_update(
+                existing,
+                expected_status=expected_status,
+                new_status=new_status,
+                to=to,
+                subject=subject,
+                body=body,
+                approval_id=approval_id,
+                clear_approval=clear_approval,
+                proposal_digest=proposal_digest,
+                sent_at=sent_at,
+            )
+            if not ok or updated is None:
+                return False, updated, reason
+            try:
+                conn.execute(
+                    """
+                    UPDATE email_drafts
+                    SET approval_id = ?, status = ?, payload = ?
+                    WHERE draft_id = ?
+                    """,
+                    (
+                        updated.approval_id,
+                        updated.status.value,
+                        updated.model_dump_json(),
+                        draft_id,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                return False, existing, "draft_invalid_transition"
+            return True, updated, "ok"
+
+    def delete_email_draft(self, draft_id: str) -> bool:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT payload FROM email_drafts WHERE draft_id = ?",
+                (draft_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            existing = EmailDraftRecord.model_validate_json(row["payload"])
+            if existing.status != EmailDraftStatus.DRAFT:
+                return False
+            cur = conn.execute(
+                "DELETE FROM email_drafts WHERE draft_id = ? AND status = ?",
+                (draft_id, EmailDraftStatus.DRAFT.value),
+            )
+            if cur.rowcount > 0:
+                conn.execute(
+                    """
+                    DELETE FROM resource_owners
+                    WHERE resource_type = ? AND resource_id = ?
+                    """,
+                    ("email_draft", draft_id),
+                )
+                return True
+            return False
+
+    def clear_email_drafts(self) -> None:
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM email_drafts")
+            conn.execute(
+                "DELETE FROM resource_owners WHERE resource_type = ?",
+                ("email_draft",),
+            )
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
@@ -3381,6 +3732,195 @@ class FirestoreStateStore(StateStore):
         for snap in list(owners_col.stream()):
             data = snap.to_dict() or {}
             if data.get("resource_type") == "uploaded_file":
+                owners_col.document(snap.id).delete()
+
+    # --- Email drafts (Issue #18) ---
+    def create_email_draft(self, draft: EmailDraftRecord) -> None:
+        if draft.status != EmailDraftStatus.DRAFT:
+            raise ValueError(
+                f"New email draft must start in DRAFT status, got {draft.status.value!r}."
+            )
+        draft_ref = self._doc("email_drafts", draft.draft_id)
+        owner_key = self._hash_doc_key(f"email_draft\x00{draft.draft_id}")
+        owner_ref = self._doc("resource_owners", owner_key)
+        now_iso = _utc_now().isoformat()
+        draft_payload = {
+            "draft_id": draft.draft_id,
+            "owner_user_id": draft.owner_user_id,
+            "approval_id": draft.approval_id,
+            "status": draft.status.value,
+            "created_at": draft.created_at.isoformat(),
+            "payload": draft.model_dump_json(),
+        }
+
+        def _create(transaction: Any) -> None:
+            existing_draft = _txn_get_snapshot(transaction, draft_ref)
+            existing_owner = _txn_get_snapshot(transaction, owner_ref)
+            if existing_draft is not None and existing_draft.exists:
+                raise ValueError(f"Email draft already exists: {draft.draft_id}")
+            if existing_owner is not None and existing_owner.exists:
+                owner_data = existing_owner.to_dict() or {}
+                if owner_data.get("owner_user_id") != draft.owner_user_id:
+                    raise ValueError(
+                        f"Resource (email_draft, {draft.draft_id}) is already owned by a different user."
+                    )
+            transaction.set(draft_ref, draft_payload)
+            if existing_owner is None or not existing_owner.exists:
+                transaction.set(
+                    owner_ref,
+                    {
+                        "resource_type": "email_draft",
+                        "resource_id": draft.draft_id,
+                        "owner_user_id": draft.owner_user_id,
+                        "owner_session_id": draft.owner_session_id,
+                        "created_at": now_iso,
+                    },
+                )
+
+        self._run_transaction(_create)
+
+    def get_email_draft(self, draft_id: str) -> Optional[EmailDraftRecord]:
+        snap = self._doc("email_drafts", draft_id).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        return EmailDraftRecord.model_validate_json(data["payload"])
+
+    def get_email_draft_by_approval(
+        self, approval_id: str
+    ) -> Optional[EmailDraftRecord]:
+        if not approval_id:
+            return None
+        for snap in self._col("email_drafts").stream():
+            data = snap.to_dict() or {}
+            if data.get("approval_id") != approval_id:
+                continue
+            record = EmailDraftRecord.model_validate_json(data["payload"])
+            if record.approval_id == approval_id:
+                return record
+        return None
+
+    def list_email_drafts(
+        self, owner_user_id: Optional[str] = None, limit: int = 100
+    ) -> List[EmailDraftRecord]:
+        if limit <= 0:
+            return []
+        drafts: List[EmailDraftRecord] = []
+        for snap in self._col("email_drafts").stream():
+            data = snap.to_dict() or {}
+            if owner_user_id is not None and data.get("owner_user_id") != owner_user_id:
+                continue
+            record = EmailDraftRecord.model_validate_json(data["payload"])
+            if owner_user_id is not None and record.owner_user_id != owner_user_id:
+                continue
+            drafts.append(record)
+        drafts.sort(key=lambda d: _to_utc_sort_key(d.created_at), reverse=True)
+        return drafts[: int(limit)]
+
+    def update_email_draft(
+        self,
+        draft_id: str,
+        *,
+        expected_status: Optional[EmailDraftStatus] = None,
+        new_status: Optional[EmailDraftStatus] = None,
+        to: Optional[str] = None,
+        subject: Optional[str] = None,
+        body: Optional[str] = None,
+        approval_id: Optional[str] = None,
+        clear_approval: bool = False,
+        proposal_digest: Optional[str] = None,
+        sent_at: Optional[datetime] = None,
+    ) -> Tuple[bool, Optional[EmailDraftRecord], str]:
+        draft_ref = self._doc("email_drafts", draft_id)
+        new_approval_ref = (
+            self._doc("email_draft_approvals", approval_id)
+            if approval_id is not None and not clear_approval
+            else None
+        )
+
+        def _update(transaction: Any) -> Tuple[bool, Optional[EmailDraftRecord], str]:
+            snap = _txn_get_snapshot(transaction, draft_ref)
+            new_approval_snap = (
+                _txn_get_snapshot(transaction, new_approval_ref)
+                if new_approval_ref is not None
+                else None
+            )
+            existing = None
+            if snap is not None and snap.exists:
+                data = snap.to_dict() or {}
+                existing = EmailDraftRecord.model_validate_json(data["payload"])
+            ok, updated, reason = _evaluate_email_draft_update(
+                existing,
+                expected_status=expected_status,
+                new_status=new_status,
+                to=to,
+                subject=subject,
+                body=body,
+                approval_id=approval_id,
+                clear_approval=clear_approval,
+                proposal_digest=proposal_digest,
+                sent_at=sent_at,
+            )
+            if not ok or updated is None:
+                return False, updated, reason
+            if new_approval_snap is not None and new_approval_snap.exists:
+                owner_data = new_approval_snap.to_dict() or {}
+                if owner_data.get("draft_id") != draft_id:
+                    return False, existing, "draft_invalid_transition"
+            if clear_approval and existing is not None and existing.approval_id:
+                old_approval_ref = self._doc("email_draft_approvals", existing.approval_id)
+                transaction.delete(old_approval_ref)
+            transaction.set(
+                draft_ref,
+                {
+                    "draft_id": updated.draft_id,
+                    "owner_user_id": updated.owner_user_id,
+                    "approval_id": updated.approval_id,
+                    "status": updated.status.value,
+                    "created_at": updated.created_at.isoformat(),
+                    "payload": updated.model_dump_json(),
+                },
+            )
+            if new_approval_ref is not None and updated.approval_id is not None:
+                transaction.set(
+                    new_approval_ref,
+                    {
+                        "approval_id": updated.approval_id,
+                        "draft_id": updated.draft_id,
+                    },
+                )
+            return True, updated, "ok"
+
+        return self._run_transaction(_update)
+
+    def delete_email_draft(self, draft_id: str) -> bool:
+        draft_ref = self._doc("email_drafts", draft_id)
+        owner_key = self._hash_doc_key(f"email_draft\x00{draft_id}")
+        owner_ref = self._doc("resource_owners", owner_key)
+
+        def _delete(transaction: Any) -> bool:
+            draft_snap = _txn_get_snapshot(transaction, draft_ref)
+            owner_snap = _txn_get_snapshot(transaction, owner_ref)
+            if draft_snap is None or not draft_snap.exists:
+                return False
+            data = draft_snap.to_dict() or {}
+            existing = EmailDraftRecord.model_validate_json(data["payload"])
+            if existing.status != EmailDraftStatus.DRAFT:
+                return False
+            transaction.delete(draft_ref)
+            if owner_snap is not None and owner_snap.exists:
+                transaction.delete(owner_ref)
+            return True
+
+        return self._run_transaction(_delete)
+
+    def clear_email_drafts(self) -> None:
+        self._clear_collection("email_drafts")
+        self._clear_collection("email_draft_approvals")
+        owners_col = self._col("resource_owners")
+        for snap in list(owners_col.stream()):
+            data = snap.to_dict() or {}
+            if data.get("resource_type") == "email_draft":
                 owners_col.document(snap.id).delete()
 
     def close(self) -> None:

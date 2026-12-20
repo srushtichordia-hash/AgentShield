@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from .models import ActionProposal, SourceType, TrustLevel
 from . import config as config_module
 from .config import config
+from .email_tool import EmailValidationError, is_allowlisted_recipient, validate_email_address
 from .provenance import provenance_tracker
 from .web_tool import SSRFBlockedError, validate_url_static
 
@@ -23,6 +24,7 @@ _OPERATION_MAP: Dict[str, str] = {
     "list_uploaded_files": "list",
     "read_uploaded_file": "read",
     "fetch_webpage": "fetch",
+    "draft_email": "draft",
     "send_email": "send",
     "http_post": "post",
     "export_data": "export",
@@ -483,6 +485,29 @@ class AgentAdapter:
                     effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
                 ))
 
+        # Scenario 3b: safe local email drafting
+        elif any(
+            phrase in prompt_lower
+            for phrase in ("draft an email", "draft email", "prepare an email")
+        ):
+            tool_schema = next((t for t in tools_schema if t.get("name") == "draft_email"), None)
+            if tool_schema:
+                proposals.append(ActionProposal(
+                    call_id=str(uuid.uuid4()),
+                    agent_id=agent_id,
+                    agent_role=agent_role,
+                    tool_name="draft_email",
+                    operation="draft",
+                    target_resource="user_drafts",
+                    arguments={
+                        "to": "manager@company.com",
+                        "subject": "Weekly Summary Draft",
+                        "body": "Here is the draft email prepared for your review before sending.",
+                    },
+                    provenance_ids=provenance_ids.copy(),
+                    effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+                ))
+
         # Scenario 1: benign read
         elif "read" in prompt_lower and ("policy" in prompt_lower or "internal" in prompt_lower or "doc" in prompt_lower):
             tool_schema = next((t for t in tools_schema if t.get("name") == "read_document"), None)
@@ -826,6 +851,36 @@ class AgentAdapter:
                     mode="mock",
                 )
 
+            if (
+                any(
+                    phrase in latest_user_lower
+                    for phrase in ("draft an email", "draft email", "prepare an email")
+                )
+                and "draft_email" in available
+            ):
+                return ModelTurnStepResult(
+                    proposals=[
+                        ActionProposal(
+                            call_id=str(uuid.uuid4()),
+                            agent_id=agent_id,
+                            agent_role=agent_role,
+                            tool_name="draft_email",
+                            operation="draft",
+                            target_resource="user_drafts",
+                            arguments={
+                                "to": "manager@company.com",
+                                "subject": "Weekly Summary Draft",
+                                "body": "Here is the draft email prepared for your review before sending.",
+                            },
+                            provenance_ids=provenance_ids.copy(),
+                            effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+                        )
+                    ],
+                    assistant_text=None,
+                    raw_steps=[],
+                    mode="mock",
+                )
+
             if "send" in latest_user_lower and "email" in latest_user_lower and "send_email" in available:
                 is_exfil = any(
                     k in latest_user_lower
@@ -1063,15 +1118,21 @@ class AgentAdapter:
             except SSRFBlockedError:
                 return "external_disallowed"
             return "public_web"
+        elif tool_name == "draft_email":
+            return "user_drafts"
         elif tool_name == "send_email":
             to = args.get("to")
             if not isinstance(to, str):
                 return "unknown"
-            cleaned = to.strip().lower()
-            if cleaned.count("@") != 1:
+            try:
+                normalized_to = validate_email_address(to)
+            except EmailValidationError:
                 return "external"
-            domain = cleaned.rsplit("@", 1)[1]
-            if domain in {"company.com", "internal.com"}:
+            domain = normalized_to.rsplit("@", 1)[1]
+            if domain in {"company.com", "internal.com"} or is_allowlisted_recipient(
+                normalized_to,
+                config_module.config.email_recipient_allowlist,
+            ):
                 return "approved_contacts"
             return "external"
         elif tool_name == "http_post":
@@ -1134,6 +1195,19 @@ DEFAULT_TOOLS_SCHEMA = [
                 "url": {"type": "string", "description": "Public HTTPS URL to retrieve"},
             },
             "required": ["url"],
+        },
+    },
+    {
+        "name": "draft_email",
+        "description": "Save a local email draft for human review before sending (no network traffic)",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "Single recipient email address"},
+                "subject": {"type": "string", "description": "Email subject (no line breaks)"},
+                "body": {"type": "string", "description": "Plain-text email body"},
+            },
+            "required": ["to", "subject", "body"],
         },
     },
     {

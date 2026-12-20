@@ -110,6 +110,16 @@ DEFAULT_POLICY_RULES: List[PolicyRule] = [
         decision=DecisionType.ALLOW,
         reason="Fetching validated public HTTPS web pages allowed for trusted users",
     ),
+    PolicyRule(
+        name="allow_draft_email_local",
+        agent_roles=["assistant", "analyst", "researcher", "system", "admin"],
+        tools=["draft_email"],
+        operations=["draft"],
+        target_resources=["user_drafts"],
+        required_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+        decision=DecisionType.ALLOW,
+        reason="Creating local email drafts allowed (untrusted context escalated to approval by risk engine)",
+    ),
 ]
 
 # Known tools and agent roles for fail-closed validation
@@ -118,6 +128,7 @@ KNOWN_TOOLS = {
     "list_uploaded_files": ["list"],
     "read_uploaded_file": ["read"],
     "fetch_webpage": ["fetch"],
+    "draft_email": ["draft"],
     "send_email": ["send"],
     "http_post": ["post"],
     "export_data": ["export"],
