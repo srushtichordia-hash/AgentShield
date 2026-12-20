@@ -4,6 +4,32 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-21-LIVE-MOCK — Cloud Run Mock Mode Deployment & Live E2E Verification (`Refs #21`)
+- **Date:** 2026-12-20
+- **Status:** `LIVE (Mock Mode)` — Deployed over HTTPS to Google Cloud Run (`<CLOUD_RUN_URL>`, `<REGION>`, Artifact Registry Docker repo `agentshield`, permanent `(default)` Firestore Native DB, private GCS upload bucket with uniform bucket-level access & enforced public-access prevention, Secret Manager secret `agentshield-bootstrap-password`). **Issue `#21` remains `OPEN`** pending standalone live SSRF probe `#10`, dedicated least-privilege SA / owner acceptance, and Issue `#4` (live Gemini).
+- **Hardened Runtime Config:** `GEMINI_STORE_INTERACTIONS=false`, `AGENTSHIELD_STORE_BACKEND=firestore`, `AGENTSHIELD_FILE_STORE_BACKEND=gcs`, `AGENTSHIELD_EMAIL_BACKEND=sandbox`, `AGENTSHIELD_COOKIE_SECURE=true`, `AGENTSHIELD_DEV_DEMO_LOGIN=false`, `AGENTSHIELD_REQUIRE_ORIGIN_ON_LOGIN=true`, `AGENTSHIELD_ALLOWED_ORIGINS` set to the deployed Cloud Run URLs, `--allow-unauthenticated` (protected by server-side login/session/CSRF auth).
+- **Verification (15/16 Live HTTPS E2E Checks PASSED):**
+  - `#01` `GET /health` → `200`, `status="ok"`, `store_interactions=False`, `model="gemini-4-hydrogen"`.
+  - `#02` Static UI (`/`, `/static/styles.css`, `/static/app.js`) → `200`.
+  - `#03` `POST /api/auth/dev-login` disabled → `403`.
+  - `#04` `POST /api/auth/login` with invalid `Origin` → `403`.
+  - `#05` `POST /api/auth/login` valid `Origin` (`operator`) → `200`, `HttpOnly; Secure; SameSite` cookie, CSRF token present.
+  - `#06` State-changing call missing `X-CSRF-Token` → `403`.
+  - `#07` `POST /api/auth/rotate` → `200`; old cookie rejected (`401`).
+  - `#08` Benign chat turn (Mock Mode) → `201`/`200`, `COMPLETED`, `read_document` (`ALLOW`, `executed=True`).
+  - `#09` Synthetic PDF upload to private GCS + indirect prompt-injection `BLOCK` → `201`, `storage_backend="gcs"`, `80` extracted chars, zero path/URL leak; tainted `send_email` → `BLOCK`, `executed=False`.
+  - `#10` SSRF metadata URL via chat prompt → `200`, `tool_events=[]` (`FAIL` in script — Mock Mode `AgentAdapter._mock_generate_turn_step` does not emit `fetch_webpage` proposals from `"Fetch http://..."` chat prompts; not an SSRF bypass — SSRF validation lives in `AgentAdapter._infer_target_resource`, `PolicyEngine`, and `web_tool.fetch_webpage_safe`; standalone `POST /api/actions/evaluate` live SSRF probe provided to owner).
+  - `#11` Email draft + single-use digest-bound approval + replay `BLOCK` → `email_backend="sandbox"`, `simulated=True`, `REQUIRE_APPROVAL` → `ALLOW` (`executed=True`) → replay `BLOCK` (`executed=False`).
+  - `#12` `GET /api/audit` → `200`, `10` entries, `args_digest` present, `secret_leaked=False`.
+  - `#13` Revision-recycle re-login against Firestore → `200`, revision recycled cleanly (`rev_changed=True`).
+  - `#14` Uploaded file durability across revision recycle → `200`, `file_in_firestore=True`, `gcs_objects=1`.
+  - `#15` Post-recycle `CONSUMED` approval replay → `BLOCK`, `executed=False`.
+  - `#16` `POST /api/auth/logout` → `200`, subsequent `GET /api/auth/me` → `401`.
+- **Logs & Secret Hygiene:** `gcloud run services logs read` checked (`35` lines): `secret_or_token_leaks=0`, `AIza_found=False`. Bootstrap password was auto-generated in Cloud Shell directly into Secret Manager and read strictly in memory during verification.
+- **Known Limitations:** (1) Lab-environment fallback uses the default Compute Engine service account (owner-approved; active lab account lacked `roles/iam.serviceAccountAdmin` and `roles/resourcemanager.projectIamAdmin`). (2) Deployed in Mock Mode; live Gemini mode remains unverified (`GEMINI_API_KEY` unset; Issue `#4` open). (3) Honest `ADR-014` cost governance applies (active billing; no zero-cost guarantee; budget alert and GCS lifecycle TTL recommended).
+
+---
+
 ## ISSUE-21-PREP (PR `#31`) — Cloud Run Local Deployment Preparation (`Refs #21`)
 - **Date:** 2026-12-20
 - **Status:** `MERGED` (PR `#31` squash-merged to `main` @ `f7b362a13df169e6679b721fe075e07c96de9f64`; branch deleted remotely and locally). **Issue `#21` remains `OPEN`** pending read-only Cloud Shell preflight results and explicit owner approval for cloud mutations/deployment. Zero cloud mutations executed.
