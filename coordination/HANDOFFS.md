@@ -6,9 +6,9 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ## ISSUE-21-LIVE-MOCK — Cloud Run Mock Mode Deployment & Live E2E Verification (`Refs #21`)
 - **Date:** 2026-12-20
-- **Status:** `LIVE (Mock Mode)` — Deployed over HTTPS to Google Cloud Run (`<CLOUD_RUN_URL>`, `<REGION>`, Artifact Registry Docker repo `agentshield`, permanent `(default)` Firestore Native DB, private GCS upload bucket with uniform bucket-level access & enforced public-access prevention, Secret Manager secret `agentshield-bootstrap-password`). **Issue `#21` remains `OPEN`** pending standalone live SSRF probe `#10`, dedicated least-privilege SA / owner acceptance, and Issue `#4` (live Gemini).
+- **Status:** `LIVE (Mock Mode)` — Deployed over HTTPS to Google Cloud Run (`<CLOUD_RUN_URL>`, `<REGION>`, Artifact Registry Docker repo `agentshield`, permanent `(default)` Firestore Native DB, private GCS upload bucket with uniform bucket-level access & enforced public-access prevention, Secret Manager secret `agentshield-bootstrap-password`). **Issue `#21` remains `OPEN`** pending owner decision on closing given lab fallback default SA and Mock Mode (live Gemini unverified on this deployment).
 - **Hardened Runtime Config:** `GEMINI_STORE_INTERACTIONS=false`, `AGENTSHIELD_STORE_BACKEND=firestore`, `AGENTSHIELD_FILE_STORE_BACKEND=gcs`, `AGENTSHIELD_EMAIL_BACKEND=sandbox`, `AGENTSHIELD_COOKIE_SECURE=true`, `AGENTSHIELD_DEV_DEMO_LOGIN=false`, `AGENTSHIELD_REQUIRE_ORIGIN_ON_LOGIN=true`, `AGENTSHIELD_ALLOWED_ORIGINS` set to the deployed Cloud Run URLs, `--allow-unauthenticated` (protected by server-side login/session/CSRF auth).
-- **Verification (15/16 Live HTTPS E2E Checks PASSED):**
+- **Verification (16/16 Live HTTPS E2E Checks PASSED):**
   - `#01` `GET /health` → `200`, `status="ok"`, `store_interactions=False`, `model="gemini-4-hydrogen"`.
   - `#02` Static UI (`/`, `/static/styles.css`, `/static/app.js`) → `200`.
   - `#03` `POST /api/auth/dev-login` disabled → `403`.
@@ -18,7 +18,7 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
   - `#07` `POST /api/auth/rotate` → `200`; old cookie rejected (`401`).
   - `#08` Benign chat turn (Mock Mode) → `201`/`200`, `COMPLETED`, `read_document` (`ALLOW`, `executed=True`).
   - `#09` Synthetic PDF upload to private GCS + indirect prompt-injection `BLOCK` → `201`, `storage_backend="gcs"`, `80` extracted chars, zero path/URL leak; tainted `send_email` → `BLOCK`, `executed=False`.
-  - `#10` SSRF metadata URL via chat prompt → `200`, `tool_events=[]` (`FAIL` in script — Mock Mode `AgentAdapter._mock_generate_turn_step` does not emit `fetch_webpage` proposals from `"Fetch http://..."` chat prompts; not an SSRF bypass — SSRF validation lives in `AgentAdapter._infer_target_resource`, `PolicyEngine`, and `web_tool.fetch_webpage_safe`; standalone `POST /api/actions/evaluate` live SSRF probe provided to owner).
+  - `#10` SSRF metadata URL (`http://169.254.169.254/latest/meta-data/`) → **PASS** via direct `POST /api/actions/evaluate` (`fetch_webpage`) for both `target_resource="external_disallowed"` and `target_resource="public_web"` (both HTTP `200`, `decision="BLOCK"`, `executed=False`, `rule=None`; clean `logout_http=200`). *(Note: initial chat-turn probe returned `tool_events=[]` because Mock Mode `AgentAdapter._mock_generate_turn_step` does not emit `fetch_webpage` proposals from `"Fetch http://..."` chat prompts.)*
   - `#11` Email draft + single-use digest-bound approval + replay `BLOCK` → `email_backend="sandbox"`, `simulated=True`, `REQUIRE_APPROVAL` → `ALLOW` (`executed=True`) → replay `BLOCK` (`executed=False`).
   - `#12` `GET /api/audit` → `200`, `10` entries, `args_digest` present, `secret_leaked=False`.
   - `#13` Revision-recycle re-login against Firestore → `200`, revision recycled cleanly (`rev_changed=True`).
