@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -18,10 +19,12 @@ _IMPORT_AUDIT_DIR = Path(tempfile.gettempdir()) / "opencode" / "agentshield_revi
 _IMPORT_AUDIT_DIR.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("AGENTSHIELD_AUDIT_LOG", str(_IMPORT_AUDIT_DIR / "import_audit.jsonl"))
 os.environ.setdefault("AGENTSHIELD_SQLITE_PATH", str(_IMPORT_AUDIT_DIR / "import_state.db"))
+os.environ.setdefault("AGENTSHIELD_UPLOADS_DIR", str(_IMPORT_AUDIT_DIR / "import_uploads"))
 os.environ["GEMINI_STORE_INTERACTIONS"] = "false"
 os.environ.pop("GEMINI_API_KEY", None)
 os.environ.pop("GOOGLE_API_KEY", None)
 
+from agentshield import config as config_module  # noqa: E402
 from agentshield import tools  # noqa: E402
 from agentshield.audit import audit_logger  # noqa: E402
 from agentshield.auth import auth_service  # noqa: E402
@@ -34,6 +37,11 @@ from agentshield.storage import default_state_store  # noqa: E402
 def isolated_global_state(tmp_path, monkeypatch):
     """Redirect audit output and reset every process-global singleton."""
     monkeypatch.setattr(audit_logger, "_log_path", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(
+        config_module,
+        "config",
+        replace(config_module.config, local_uploads_dir=str(tmp_path / "uploads")),
+    )
 
     with authorization_layer._lock:
         authorization_layer._approvals.clear()
@@ -46,6 +54,7 @@ def isolated_global_state(tmp_path, monkeypatch):
     default_state_store.clear_sessions()
     default_state_store.clear_resource_owners()
     default_state_store.clear_chat_state()
+    default_state_store.clear_uploaded_files()
     tools._clear_registry()
 
     yield
@@ -57,6 +66,7 @@ def isolated_global_state(tmp_path, monkeypatch):
     default_state_store.clear_sessions()
     default_state_store.clear_resource_owners()
     default_state_store.clear_chat_state()
+    default_state_store.clear_uploaded_files()
 
 
 @pytest.fixture

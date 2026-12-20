@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
+import json
 import logging
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Literal, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,11 +32,22 @@ from .models import (
     RiskLevel,
     SessionRecord,
     SourceRecord,
+    SourceType,
     ToolEventRecord,
     TrustLevel,
+    UploadedFilePublic,
+    UploadedFileRecord,
 )
+import hashlib
 import uuid
 from . import config as config_module
+from . import file_store as file_store_module
+from . import storage as storage_module
+from .file_store import (
+    UploadTooLargeError,
+    UploadValidationError,
+    validate_and_extract_upload,
+)
 from .auth import (
     _log_security_event,
     auth_service,
@@ -122,6 +135,38 @@ class ProvenanceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sources: List[SourceRecord]
+
+
+class UploadedFileListResponse(BaseModel):
+    """Response for owner-scoped uploaded file metadata (no object_key or paths)."""
+    model_config = ConfigDict(extra="forbid")
+
+    files: List[UploadedFilePublic]
+
+
+class UploadedFileDeleteResponse(BaseModel):
+    """Response for deleting an uploaded file."""
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    file_id: str
+
+
+def _uploaded_file_to_public(record: UploadedFileRecord) -> UploadedFilePublic:
+    return UploadedFilePublic(
+        file_id=record.file_id,
+        display_name=record.display_name,
+        extension=record.extension,
+        content_type=record.content_type,
+        size_bytes=record.size_bytes,
+        content_sha256=record.content_sha256,
+        storage_backend=record.storage_backend,
+        provenance_source_id=record.provenance_source_id,
+        extracted_char_count=record.extracted_char_count,
+        page_count=record.page_count,
+        truncated=record.truncated,
+        created_at=record.created_at,
+    )
 
 
 class ChatSessionCreateInput(BaseModel):
@@ -275,12 +320,104 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     yield
 
 
+_UPLOAD_MULTIPART_OVERHEAD_BYTES = 256 * 1024
+_UPLOAD_IO_TIMEOUT_SECONDS = 15.0
+
+
+class _UploadBodyTooLargeError(Exception):
+    """Internal sentinel raised when streamed upload body exceeds the hard limit."""
+
+
+class _UploadBodyLimitMiddleware:
+    """Pure ASGI middleware bounding POST /api/files/upload body size before multipart parsing."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self._app = asgi_app
+
+    @staticmethod
+    async def _send_json_error(send: Any, status_code: int, detail: str) -> None:
+        body = json.dumps({"detail": detail}, separators=(",", ":")).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status_code,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path", "").rstrip("/") != "/api/files/upload"
+        ):
+            await self._app(scope, receive, send)
+            return
+
+        max_upload_bytes = config_module.config.max_upload_bytes
+        max_body_bytes = max_upload_bytes + _UPLOAD_MULTIPART_OVERHEAD_BYTES
+
+        for raw_key, raw_val in scope.get("headers", ()):
+            if raw_key.lower() == b"content-length":
+                try:
+                    content_length = int(raw_val.decode("ascii").strip())
+                except (UnicodeDecodeError, ValueError):
+                    await self._send_json_error(send, 400, "Invalid Content-Length header.")
+                    return
+                if content_length < 0:
+                    await self._send_json_error(send, 400, "Invalid Content-Length header.")
+                    return
+                if content_length > max_body_bytes:
+                    await self._send_json_error(
+                        send,
+                        413,
+                        f"Uploaded file exceeds maximum allowed size ({max_upload_bytes} bytes).",
+                    )
+                    return
+
+        received_bytes = 0
+        response_started = False
+
+        async def limited_receive() -> Dict[str, Any]:
+            nonlocal received_bytes
+            message = await receive()
+            if message.get("type") == "http.request":
+                body_chunk = message.get("body", b"") or b""
+                received_bytes += len(body_chunk)
+                if received_bytes > max_body_bytes:
+                    raise _UploadBodyTooLargeError()
+            return message
+
+        async def tracked_send(message: Dict[str, Any]) -> None:
+            nonlocal response_started
+            if message.get("type") == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self._app(scope, limited_receive, tracked_send)
+        except _UploadBodyTooLargeError:
+            if not response_started:
+                await self._send_json_error(
+                    send,
+                    413,
+                    f"Uploaded file exceeds maximum allowed size ({max_upload_bytes} bytes).",
+                )
+            else:
+                raise
+
+
 app = FastAPI(
     title="AgentShield",
     description="Runtime security and authorization layer for autonomous AI agents",
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(_UploadBodyLimitMiddleware)
 
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -888,6 +1025,238 @@ async def list_provenance(
     """
     sources = provenance_tracker.list_sources(limit=limit, owner_user_id=auth.user_id)
     return ProvenanceListResponse(sources=sources)
+
+
+# ============================================================================
+# Secure File Upload Endpoints (Issue #16)
+# ============================================================================
+
+_UPLOAD_CHUNK_BYTES = 64 * 1024
+
+
+@app.post(
+    "/api/files/upload",
+    response_model=UploadedFilePublic,
+    status_code=201,
+)
+async def upload_file(
+    file: UploadFile = File(...),
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> UploadedFilePublic:
+    """Upload a document to private storage and register it as untrusted provenance."""
+    cfg = config_module.config
+    max_bytes = cfg.max_upload_bytes
+    buf = bytearray()
+    try:
+        while True:
+            chunk = await file.read(_UPLOAD_CHUNK_BYTES)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Uploaded file exceeds maximum allowed size ({max_bytes} bytes).",
+                )
+            buf.extend(chunk)
+    finally:
+        await file.close()
+
+    raw_bytes = bytes(buf)
+    del buf
+
+    try:
+        extracted = await asyncio.wait_for(
+            asyncio.to_thread(
+                validate_and_extract_upload,
+                file.filename,
+                raw_bytes,
+                file.content_type,
+                max_bytes=cfg.max_upload_bytes,
+                pdf_max_pages=cfg.pdf_max_pages,
+                pdf_max_chars=cfg.pdf_max_chars,
+            ),
+            timeout=_UPLOAD_IO_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=400, detail="Uploaded file validation timed out.")
+    except UploadTooLargeError:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Uploaded file exceeds maximum allowed size ({max_bytes} bytes).",
+        )
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    file_id = str(uuid.uuid4())
+    object_key = f"uploads/{file_id}{extracted.extension}"
+    fstore = file_store_module.get_file_store()
+    backend_name = fstore.backend_name
+    if backend_name not in ("local", "gcs"):
+        raise HTTPException(status_code=500, detail="Invalid file storage backend configuration")
+
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(fstore.put_bytes, object_key, raw_bytes, extracted.content_type),
+            timeout=_UPLOAD_IO_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        try:
+            await asyncio.to_thread(fstore.delete_bytes, object_key)
+        except Exception:
+            logger.error("Best-effort rollback delete failed after storage timeout")
+        raise HTTPException(status_code=500, detail="Failed to store uploaded file")
+    except Exception:
+        logger.exception("Failed to write uploaded file bytes")
+        raise HTTPException(status_code=500, detail="Failed to store uploaded file")
+
+    source_record: Optional[SourceRecord] = None
+    try:
+        source_record = provenance_tracker.register_source(
+            source_type=SourceType.DOCUMENT,
+            origin=f"upload:{file_id}",
+            content=extracted.extracted_text.encode("utf-8"),
+            trust_level=TrustLevel.UNTRUSTED_EXTERNAL,
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
+        record = UploadedFileRecord(
+            file_id=file_id,
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+            display_name=extracted.display_name,
+            extension=extracted.extension,  # type: ignore[arg-type]
+            content_type=extracted.content_type,
+            size_bytes=extracted.size_bytes,
+            content_sha256=extracted.content_sha256,
+            storage_backend=backend_name,  # type: ignore[arg-type]
+            object_key=object_key,
+            provenance_source_id=source_record.source_id,
+            extracted_char_count=len(extracted.extracted_text),
+            page_count=extracted.page_count,
+            truncated=extracted.truncated,
+        )
+        storage_module.default_state_store.create_uploaded_file(record)
+    except Exception:
+        try:
+            await asyncio.to_thread(fstore.delete_bytes, object_key)
+        except Exception:
+            logger.error("Best-effort rollback delete failed for uploaded file")
+        if source_record is not None:
+            try:
+                provenance_tracker._store.delete_source(source_record.source_id)
+            except Exception:
+                logger.error("Best-effort provenance rollback failed for uploaded file")
+        logger.exception("Failed to persist uploaded file metadata")
+        raise HTTPException(status_code=500, detail="Failed to persist uploaded file metadata")
+
+    try:
+        event_id = str(uuid.uuid4())
+        digest = hashlib.sha256(f"file_uploaded:{file_id}:{event_id}".encode("utf-8")).hexdigest()
+        audit_logger.log_decision(
+            decision_id=event_id,
+            proposal_digest=digest,
+            agent_id=auth.agent_id,
+            tool_name="file_upload",
+            target_resource=f"uploaded_file:{file_id}",
+            effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            provenance_ids=[source_record.source_id],
+            policy_rule="file_uploaded",
+            risk_level=RiskLevel.LOW,
+            risk_factors=[],
+            decision=DecisionType.ALLOW,
+            executed=True,
+            arguments={
+                "extension": extracted.extension,
+                "size_bytes": extracted.size_bytes,
+                "extracted_char_count": len(extracted.extracted_text),
+            },
+            explanation=(
+                f"Uploaded file stored (ext={extracted.extension}, "
+                f"bytes={extracted.size_bytes}, chars={len(extracted.extracted_text)})"
+            ),
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
+    except Exception:
+        logger.error("Failed to write redacted file_uploaded audit event")
+
+    return _uploaded_file_to_public(record)
+
+
+@app.get("/api/files", response_model=UploadedFileListResponse)
+async def list_files(
+    limit: int = Query(100, ge=1, le=200),
+    auth: AuthContext = Depends(require_auth),
+) -> UploadedFileListResponse:
+    """List uploaded file metadata owned by the authenticated user."""
+    records = storage_module.default_state_store.list_uploaded_files(
+        owner_user_id=auth.user_id,
+        limit=limit,
+    )
+    return UploadedFileListResponse(
+        files=[_uploaded_file_to_public(rec) for rec in records]
+    )
+
+
+@app.delete("/api/files/{file_id}", response_model=UploadedFileDeleteResponse)
+async def delete_file_endpoint(
+    file_id: str,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> UploadedFileDeleteResponse:
+    """Delete an owner-verified uploaded file and its stored bytes."""
+    try:
+        parsed_uuid = uuid.UUID(file_id)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=404, detail="Uploaded file not found")
+    if str(parsed_uuid) != file_id:
+        raise HTTPException(status_code=404, detail="Uploaded file not found")
+
+    record = storage_module.default_state_store.get_uploaded_file(file_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Uploaded file not found")
+    auth_service.enforce_ownership(auth, record.owner_user_id, "uploaded_file", file_id)
+
+    deleted = storage_module.default_state_store.delete_uploaded_file(file_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Uploaded file not found")
+
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(file_store_module.get_file_store().delete_bytes, record.object_key),
+            timeout=_UPLOAD_IO_TIMEOUT_SECONDS,
+        )
+    except ValueError:
+        logger.error("Invalid object key encountered while deleting uploaded file")
+        raise HTTPException(status_code=500, detail="Failed to delete uploaded file")
+    except Exception:
+        logger.exception("Failed to delete uploaded file bytes")
+        raise HTTPException(status_code=500, detail="Failed to delete uploaded file")
+
+    try:
+        event_id = str(uuid.uuid4())
+        digest = hashlib.sha256(f"file_deleted:{file_id}:{event_id}".encode("utf-8")).hexdigest()
+        audit_logger.log_decision(
+            decision_id=event_id,
+            proposal_digest=digest,
+            agent_id=auth.agent_id,
+            tool_name="file_delete",
+            target_resource=f"uploaded_file:{file_id}",
+            effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
+            provenance_ids=[record.provenance_source_id],
+            policy_rule="file_deleted",
+            risk_level=RiskLevel.LOW,
+            risk_factors=[],
+            decision=DecisionType.ALLOW,
+            executed=True,
+            arguments={"extension": record.extension, "size_bytes": record.size_bytes},
+            explanation="Uploaded file deleted",
+            owner_user_id=auth.user_id,
+            owner_session_id=auth.session_id,
+        )
+    except Exception:
+        logger.error("Failed to write redacted file_deleted audit event")
+
+    return UploadedFileDeleteResponse(status="deleted", file_id=file_id)
 
 
 # ============================================================================

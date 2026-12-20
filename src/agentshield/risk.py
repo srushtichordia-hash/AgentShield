@@ -21,6 +21,8 @@ class RiskFactor:
 # Base risk scores per tool (calibrated so trusted sensitive actions land at HIGH, not CRITICAL)
 TOOL_BASE_RISK: Dict[str, int] = {
     "read_document": 10,
+    "list_uploaded_files": 5,
+    "read_uploaded_file": 10,
     "send_email": 25,
     "http_post": 30,
     "export_data": 35,
@@ -48,6 +50,8 @@ TRUST_RISK_MODIFIER: Dict[TrustLevel, int] = {
 # Tool-specific risk factors (untrusted_provenance removed from read_document, added contextually)
 TOOL_RISK_FACTORS: Dict[str, List[str]] = {
     "read_document": [],
+    "list_uploaded_files": [],
+    "read_uploaded_file": [],
     "send_email": ["external_network_call", "data_exfiltration"],
     "http_post": ["external_network_call", "data_exfiltration"],
     "export_data": ["data_exfiltration", "large_payload"],
@@ -108,7 +112,14 @@ class RiskEngine:
                 factors.append(factor.description)
                 factor_score += factor.weight
 
-        if target_resource not in ["internal", "docs", "knowledge_base", "approved_contacts", "internal_systems"]:
+        if target_resource not in [
+            "internal",
+            "docs",
+            "knowledge_base",
+            "approved_contacts",
+            "internal_systems",
+            "user_uploads",
+        ]:
             factor = next((f for f in RISK_FACTORS if f.name == "unknown_target"), None)
             if factor and factor.description not in factors:
                 factors.append(factor.description)

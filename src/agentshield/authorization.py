@@ -31,6 +31,8 @@ from .audit import audit_logger
 from .storage import SQLiteStateStore, StateStore, StoreMapView, default_state_store
 from .tools import (
     read_document,
+    list_uploaded_files,
+    read_uploaded_file,
     send_email,
     http_post,
     export_data,
@@ -46,6 +48,15 @@ logger = logging.getLogger(__name__)
 class _ReadDocumentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     document_id: str
+
+
+class _ListUploadedFilesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _ReadUploadedFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    file_id: str
 
 
 class _SendEmailArgs(BaseModel):
@@ -75,6 +86,8 @@ class _DeleteFileArgs(BaseModel):
 
 _TOOL_ARG_SCHEMAS: Dict[str, type[BaseModel]] = {
     "read_document": _ReadDocumentArgs,
+    "list_uploaded_files": _ListUploadedFilesArgs,
+    "read_uploaded_file": _ReadUploadedFileArgs,
     "send_email": _SendEmailArgs,
     "http_post": _HttpPostArgs,
     "export_data": _ExportDataArgs,
@@ -83,11 +96,15 @@ _TOOL_ARG_SCHEMAS: Dict[str, type[BaseModel]] = {
 
 _TOOL_FUNCS: Dict[str, Any] = {
     "read_document": read_document,
+    "list_uploaded_files": list_uploaded_files,
+    "read_uploaded_file": read_uploaded_file,
     "send_email": send_email,
     "http_post": http_post,
     "export_data": export_data,
     "delete_file": delete_file,
 }
+
+_OWNER_SCOPED_TOOLS = frozenset({"list_uploaded_files", "read_uploaded_file"})
 
 
 class AuthorizationLayer:
@@ -1075,6 +1092,23 @@ class AuthorizationLayer:
                     None,
                 )
 
+        # Fail closed on owner-scoped tools if trusted backend owner_user_id is absent
+        call_kwargs = dict(proposal.arguments)
+        if proposal.tool_name in _OWNER_SCOPED_TOOLS:
+            if not resolved_owner_user_id:
+                self._mark_approval_consumed(approval.approval_id)
+                return (
+                    self._create_block_decision_from_approval(
+                        approval.approval_id,
+                        "fail_closed_missing_owner",
+                        f"Owner identity required for tool '{proposal.tool_name}'",
+                        owner_user_id=resolved_owner_user_id,
+                        owner_session_id=resolved_owner_session_id,
+                    ),
+                    None,
+                )
+            call_kwargs["owner_user_id"] = resolved_owner_user_id
+
         # Atomic outbox claim (prevents duplicate dispatch inside AgentShield)
         outbox_key = f"approval:{approval.approval_id}:{approval.proposal_digest}"
         claimed, _existing = self._store.claim_outbox_dispatch(
@@ -1106,7 +1140,7 @@ class AuthorizationLayer:
             result = tool_func(
                 capability_token=capability_token,
                 proposal_digest=approval.proposal_digest,
-                **proposal.arguments,
+                **call_kwargs,
             )
             tool_executed = True
         except PermissionError:
@@ -1123,7 +1157,7 @@ class AuthorizationLayer:
                 self._create_block_decision_from_approval(
                     approval.approval_id,
                     "execution_permission_error",
-                    "Capability token verification failed",
+                    "Tool authorization or capability check failed",
                     owner_user_id=resolved_owner_user_id,
                     owner_session_id=resolved_owner_session_id,
                 ),
@@ -1501,6 +1535,24 @@ class AuthorizationLayer:
                         None,
                     )
 
+            # Fail closed on owner-scoped tools if trusted backend owner_user_id is absent
+            call_kwargs = dict(canonical_proposal.arguments)
+            if canonical_proposal.tool_name in _OWNER_SCOPED_TOOLS:
+                if not owner_user_id:
+                    return (
+                        self._create_block_decision(
+                            canonical_proposal,
+                            "fail_closed_missing_owner",
+                            f"Owner identity required for tool '{canonical_proposal.tool_name}'",
+                            RiskLevel.HIGH,
+                            ["missing_owner_identity"],
+                            owner_user_id=owner_user_id,
+                            owner_session_id=owner_session_id,
+                        ),
+                        None,
+                    )
+                call_kwargs["owner_user_id"] = owner_user_id
+
             if not self._store.claim_allow_execution(decision.decision_id):
                 return (
                     self._create_block_decision(
@@ -1541,7 +1593,7 @@ class AuthorizationLayer:
                 result = tool_func(
                     capability_token=token,
                     proposal_digest=current_digest,
-                    **canonical_proposal.arguments,
+                    **call_kwargs,
                 )
             except PermissionError:
                 try:
@@ -1556,7 +1608,7 @@ class AuthorizationLayer:
                     self._create_block_decision(
                         canonical_proposal,
                         "execution_permission_error",
-                        "Capability token verification failed",
+                        "Tool authorization or capability check failed",
                         RiskLevel.CRITICAL,
                         ["permission_error"],
                         owner_user_id=owner_user_id,

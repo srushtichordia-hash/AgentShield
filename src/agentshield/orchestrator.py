@@ -383,12 +383,39 @@ class AgentOrchestrator:
         session: ChatSession,
         tool_name: str,
         raw_output: str,
+        tool_args: Optional[Dict[str, Any]] = None,
     ) -> ChatSession:
-        """Register tool output as UNTRUSTED_EXTERNAL linked to all prior session provenance."""
+        """Register tool output as UNTRUSTED_EXTERNAL linked to all prior session provenance.
+
+        For `read_uploaded_file`, registers as SourceType.DOCUMENT with
+        origin `upload:<file_id>` so uploaded documents remain unmistakably
+        tagged as untrusted document taint across multi-step turns.
+        """
         prior_ids = list(session.provenance_ids)
+        if tool_name == "read_uploaded_file":
+            raw_file_id: Optional[str] = None
+            if isinstance(tool_args, dict) and isinstance(tool_args.get("file_id"), str):
+                raw_file_id = tool_args["file_id"]
+            else:
+                try:
+                    parsed = json.loads(raw_output)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("file_id"), str):
+                        raw_file_id = parsed["file_id"]
+                except (ValueError, TypeError):
+                    raw_file_id = None
+            safe_file_id = (
+                "".join(ch for ch in (raw_file_id or "") if ch.isalnum() or ch in ("-", "_"))[:64]
+                or "unknown"
+            )
+            source_type = SourceType.DOCUMENT
+            origin = f"upload:{safe_file_id}"
+        else:
+            source_type = SourceType.TOOL_OUTPUT
+            origin = f"tool:{tool_name}"
+
         output_source = self._provenance.register_source(
-            source_type=SourceType.TOOL_OUTPUT,
-            origin=f"tool:{tool_name}",
+            source_type=source_type,
+            origin=origin,
             content=raw_output.encode("utf-8"),
             trust_level=TrustLevel.UNTRUSTED_EXTERNAL,
             contributing_sources=prior_ids,
@@ -584,6 +611,7 @@ class AgentOrchestrator:
                             session,
                             canonical_proposal.tool_name,
                             raw_output,
+                            tool_args=canonical_proposal.arguments,
                         )
                         tool_msg = ChatMessage(
                             message_id=str(uuid.uuid4()),

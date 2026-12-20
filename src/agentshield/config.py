@@ -3,8 +3,49 @@
 import math
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, Tuple
 from urllib.parse import urlparse
+
+_STATIC_DIR = (Path(__file__).parent / "static").resolve()
+
+
+def _validate_int_range(name: str, value: object, min_val: int, max_val: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not (min_val <= value <= max_val):
+        raise ValueError(f"{name} must be an integer between {min_val} and {max_val}.")
+    return value
+
+
+def _validate_uploads_dir(raw: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("AGENTSHIELD_UPLOADS_DIR must be non-empty.")
+    cleaned = raw.strip()
+    if "\x00" in cleaned:
+        raise ValueError("AGENTSHIELD_UPLOADS_DIR must not contain NUL bytes.")
+    resolved = Path(cleaned).expanduser().resolve()
+    if resolved == _STATIC_DIR or resolved.is_relative_to(_STATIC_DIR):
+        raise ValueError(
+            "AGENTSHIELD_UPLOADS_DIR must not resolve inside src/agentshield/static."
+        )
+    return cleaned
+
+
+def _validate_gcs_prefix(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("AGENTSHIELD_GCS_PREFIX must be a string.")
+    cleaned = raw.strip()
+    if "\x00" in cleaned or "\\" in cleaned:
+        raise ValueError("AGENTSHIELD_GCS_PREFIX contains invalid characters.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError("AGENTSHIELD_GCS_PREFIX must not contain control characters.")
+    if cleaned.startswith("/"):
+        raise ValueError("AGENTSHIELD_GCS_PREFIX must not start with '/'.")
+    parts = [p for p in cleaned.split("/") if p]
+    if ".." in parts or "." in parts:
+        raise ValueError("AGENTSHIELD_GCS_PREFIX must not contain path traversal segments.")
+    if not cleaned:
+        return "uploads/"
+    return cleaned if cleaned.endswith("/") else f"{cleaned}/"
 
 
 def _parse_bool_env(name: str, default: bool) -> bool:
@@ -105,6 +146,15 @@ class Config:
     gemini_timeout_seconds: float = 25.0
     gemini_max_retries: int = 2
 
+    # Secure file upload & private storage (Issue #16)
+    file_store_backend: str = "local"
+    local_uploads_dir: str = "uploads_storage"
+    gcs_uploads_bucket: Optional[str] = None
+    gcs_uploads_prefix: str = "uploads/"
+    max_upload_bytes: int = 5 * 1024 * 1024
+    pdf_max_pages: int = 50
+    pdf_max_chars: int = 100_000
+
     def __post_init__(self) -> None:
         _validate_cookie_name(self.session_cookie_name)
         if self.session_absolute_ttl_seconds <= 0:
@@ -148,6 +198,43 @@ class Config:
             raise ValueError(
                 "AGENTSHIELD_GEMINI_MAX_RETRIES must be an integer between 0 and 5."
             )
+
+        if not isinstance(self.file_store_backend, str):
+            raise ValueError(
+                "Invalid AGENTSHIELD_FILE_STORE_BACKEND; expected 'local' or 'gcs'."
+            )
+        file_store_backend = self.file_store_backend.strip().lower()
+        if file_store_backend not in ("local", "gcs"):
+            raise ValueError(
+                f"Invalid AGENTSHIELD_FILE_STORE_BACKEND={self.file_store_backend!r}; "
+                "expected 'local' or 'gcs'."
+            )
+        object.__setattr__(self, "file_store_backend", file_store_backend)
+
+        validated_uploads_dir = _validate_uploads_dir(self.local_uploads_dir)
+        object.__setattr__(self, "local_uploads_dir", validated_uploads_dir)
+
+        bucket = self.gcs_uploads_bucket
+        if bucket is not None:
+            if not isinstance(bucket, str):
+                raise ValueError("AGENTSHIELD_GCS_BUCKET must be a string.")
+            bucket = bucket.strip() or None
+        if file_store_backend == "gcs" and not bucket:
+            raise ValueError(
+                "AGENTSHIELD_GCS_BUCKET must be non-empty when AGENTSHIELD_FILE_STORE_BACKEND='gcs'."
+            )
+        object.__setattr__(self, "gcs_uploads_bucket", bucket)
+
+        validated_prefix = _validate_gcs_prefix(self.gcs_uploads_prefix)
+        object.__setattr__(self, "gcs_uploads_prefix", validated_prefix)
+
+        _validate_int_range(
+            "AGENTSHIELD_MAX_UPLOAD_BYTES", self.max_upload_bytes, 1, 50 * 1024 * 1024
+        )
+        _validate_int_range("AGENTSHIELD_PDF_MAX_PAGES", self.pdf_max_pages, 1, 500)
+        _validate_int_range(
+            "AGENTSHIELD_PDF_MAX_CHARS", self.pdf_max_chars, 100, 2_000_000
+        )
 
 
 def load_config() -> Config:
@@ -213,6 +300,52 @@ def load_config() -> Config:
             "AGENTSHIELD_GEMINI_MAX_RETRIES must be an integer between 0 and 5."
         ) from exc
 
+    file_store_backend = os.environ.get("AGENTSHIELD_FILE_STORE_BACKEND", "local").strip().lower()
+    if file_store_backend not in ("local", "gcs"):
+        raise ValueError(
+            f"Invalid AGENTSHIELD_FILE_STORE_BACKEND={file_store_backend!r}; expected 'local' or 'gcs'."
+        )
+
+    local_uploads_dir = _validate_uploads_dir(
+        os.environ.get("AGENTSHIELD_UPLOADS_DIR", "uploads_storage")
+    )
+    raw_gcs_bucket = os.environ.get("AGENTSHIELD_GCS_BUCKET")
+    gcs_uploads_bucket = raw_gcs_bucket.strip() or None if raw_gcs_bucket is not None else None
+    if file_store_backend == "gcs" and not gcs_uploads_bucket:
+        raise ValueError(
+            "AGENTSHIELD_GCS_BUCKET must be non-empty when AGENTSHIELD_FILE_STORE_BACKEND='gcs'."
+        )
+    gcs_uploads_prefix = _validate_gcs_prefix(
+        os.environ.get("AGENTSHIELD_GCS_PREFIX", "uploads/")
+    )
+
+    try:
+        max_upload_bytes = int(
+            os.environ.get("AGENTSHIELD_MAX_UPLOAD_BYTES", str(5 * 1024 * 1024))
+        )
+    except ValueError as exc:
+        raise ValueError(
+            f"AGENTSHIELD_MAX_UPLOAD_BYTES must be an integer between 1 and {50 * 1024 * 1024}."
+        ) from exc
+
+    try:
+        pdf_max_pages = int(
+            os.environ.get("AGENTSHIELD_PDF_MAX_PAGES", "50")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_PDF_MAX_PAGES must be an integer between 1 and 500."
+        ) from exc
+
+    try:
+        pdf_max_chars = int(
+            os.environ.get("AGENTSHIELD_PDF_MAX_CHARS", "100000")
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "AGENTSHIELD_PDF_MAX_CHARS must be an integer between 100 and 2000000."
+        ) from exc
+
     return Config(
         gemini_api_key=os.environ.get("GEMINI_API_KEY"),
         gemini_model=os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen"),
@@ -234,6 +367,13 @@ def load_config() -> Config:
         orchestrator_max_steps=orchestrator_max_steps,
         gemini_timeout_seconds=gemini_timeout_seconds,
         gemini_max_retries=gemini_max_retries,
+        file_store_backend=file_store_backend,
+        local_uploads_dir=local_uploads_dir,
+        gcs_uploads_bucket=gcs_uploads_bucket,
+        gcs_uploads_prefix=gcs_uploads_prefix,
+        max_upload_bytes=max_upload_bytes,
+        pdf_max_pages=pdf_max_pages,
+        pdf_max_chars=pdf_max_chars,
     )
 
 

@@ -80,11 +80,33 @@ DEFAULT_POLICY_RULES: List[PolicyRule] = [
         decision=DecisionType.ALLOW,
         reason="System agents can read documents",
     ),
+    PolicyRule(
+        name="allow_list_uploaded_files",
+        agent_roles=["assistant", "analyst", "researcher", "system", "admin"],
+        tools=["list_uploaded_files"],
+        operations=["list"],
+        target_resources=["user_uploads"],
+        required_trust=TrustLevel.TRUSTED_USER,
+        decision=DecisionType.ALLOW,
+        reason="Listing user-owned uploaded files allowed for trusted users",
+    ),
+    PolicyRule(
+        name="allow_read_uploaded_file",
+        agent_roles=["assistant", "analyst", "researcher", "system", "admin"],
+        tools=["read_uploaded_file"],
+        operations=["read"],
+        target_resources=["user_uploads"],
+        required_trust=TrustLevel.TRUSTED_USER,
+        decision=DecisionType.ALLOW,
+        reason="Reading user-owned uploaded files allowed for trusted users",
+    ),
 ]
 
 # Known tools and agent roles for fail-closed validation
 KNOWN_TOOLS = {
     "read_document": ["read"],
+    "list_uploaded_files": ["list"],
+    "read_uploaded_file": ["read"],
     "send_email": ["send"],
     "http_post": ["post"],
     "export_data": ["export"],

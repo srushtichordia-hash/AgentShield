@@ -32,6 +32,7 @@ htmlcov/
 
 # Runtime audit logs and local data
 audit_logs/
+uploads_storage/
 *.jsonl
 *.sqlite
 *.db
