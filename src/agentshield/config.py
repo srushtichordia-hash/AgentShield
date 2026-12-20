@@ -197,6 +197,7 @@ class Config:
     session_idle_timeout_seconds: int = 1800
     auth_dev_demo_login: bool = False
     auth_allowed_origins: Tuple[str, ...] = ()
+    auth_require_origin_on_login: bool = False
 
     # Conversational agent orchestrator (Issue #15)
     orchestrator_max_steps: int = 5
@@ -431,6 +432,9 @@ def load_config() -> Config:
     auth_allowed_origins = _parse_allowed_origins(
         os.environ.get("AGENTSHIELD_ALLOWED_ORIGINS")
     )
+    auth_require_origin_on_login = _parse_bool_env(
+        "AGENTSHIELD_REQUIRE_ORIGIN_ON_LOGIN", False
+    )
 
     try:
         orchestrator_max_steps = int(
@@ -596,13 +600,14 @@ def load_config() -> Config:
         host=os.environ.get("AGENTSHIELD_HOST", "0.0.0.0"),
         port=int(os.environ.get("AGENTSHIELD_PORT", "8000")),
         debug=os.environ.get("AGENTSHIELD_DEBUG", "false").lower() == "true",
-        require_approval_for_sensitive=os.environ.get("AGENTSHIELD_REQUIRE_APPROVAL", "true").lower() == "true",
+        require_approval_for_sensitive=_parse_bool_env("AGENTSHIELD_REQUIRE_APPROVAL", True),
         session_cookie_name=session_cookie_name,
         cookie_secure=cookie_secure,
         session_absolute_ttl_seconds=session_absolute_ttl_seconds,
         session_idle_timeout_seconds=session_idle_timeout_seconds,
         auth_dev_demo_login=auth_dev_demo_login,
         auth_allowed_origins=auth_allowed_origins,
+        auth_require_origin_on_login=auth_require_origin_on_login,
         orchestrator_max_steps=orchestrator_max_steps,
         gemini_timeout_seconds=gemini_timeout_seconds,
         gemini_max_retries=gemini_max_retries,

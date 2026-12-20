@@ -598,7 +598,7 @@ class AgentAdapter:
             "model": config.gemini_model,
             "input": prompt,
             "tools": tool_defs,
-            "store": bool(config.gemini_store_interactions),
+            "store": False,
         }
         if system_instruction is not None:
             request_kwargs["system_instruction"] = system_instruction

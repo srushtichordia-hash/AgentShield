@@ -471,7 +471,10 @@
     clear(document.getElementById("chat-timeline"));
     clear(document.getElementById("guard-sources-list"));
     clear(document.getElementById("guard-latest-summary"));
+    document.getElementById("chat-title").textContent = "New Chat";
+    document.getElementById("chat-provenance-count").textContent = "0 sources";
     document.getElementById("chat-input").value = "";
+    document.getElementById("login-username").value = "";
     document.getElementById("login-password").value = "";
     document.getElementById("input-origin").value = "";
     document.getElementById("input-prompt").value = "";
@@ -506,6 +509,8 @@
       p.classList.toggle("active", p.dataset.filter === "ALL");
     });
 
+    document.getElementById("guard-sources-count").textContent = "0";
+    renderLiveGuardPanel();
     resetLabVerdictPanel();
     switchTab("workspace");
 

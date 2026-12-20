@@ -9,7 +9,7 @@ import logging
 import threading
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import config as config_module
@@ -53,8 +53,24 @@ _SYSTEM_INSTRUCTION = (
 )
 
 
+# Keep persisted tool messages well under Firestore's 1 MiB document size limit.
+_MAX_PERSISTED_TOOL_MESSAGE_CHARS = 200_000
+
+
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _cap_tool_message_content(content: str) -> str:
+    if len(content) <= _MAX_PERSISTED_TOOL_MESSAGE_CHARS:
+        return content
+    return content[:_MAX_PERSISTED_TOOL_MESSAGE_CHARS] + "\n[truncated]"
 
 
 def _build_redacted_args_summary(arguments: Dict[str, Any]) -> Dict[str, str]:
@@ -187,6 +203,23 @@ class AgentOrchestrator:
             )
             raise PermissionError("Authenticated session role mismatch")
         return server_role
+
+    def _ensure_session_active(self, auth: AuthContext) -> None:
+        """Halt in-flight turns if a persisted auth session was revoked or expired."""
+        session = self._store.get_session_by_id(auth.session_id)
+        if session is None:
+            return
+        if session.revoked:
+            raise PermissionError("Session revoked")
+        now = _utc_now()
+        if now >= _to_utc(session.expires_at):
+            raise PermissionError("Session expired")
+        idle_delta = timedelta(seconds=config_module.config.session_idle_timeout_seconds)
+        if (now - _to_utc(session.last_seen_at)) >= idle_delta:
+            raise PermissionError("Session idle timeout exceeded")
+        user = self._store.get_user_by_id(session.user_id)
+        if user is None or not user.is_active or session.session_version != user.session_version:
+            raise PermissionError("Session revoked")
 
     def _validate_session_access(self, auth: AuthContext, session_id: str) -> ChatSession:
         session = self._store.get_chat_session(session_id)
@@ -518,6 +551,7 @@ class AgentOrchestrator:
         current_step_index = start_step_index
 
         while steps_executed < step_budget:
+            self._ensure_session_active(auth)
             model_steps = self._build_model_steps(messages)
             try:
                 step_result = adapter.generate_turn_step(
@@ -595,6 +629,7 @@ class AgentOrchestrator:
                 if steps_executed >= step_budget:
                     break
 
+                self._ensure_session_active(auth)
                 steps_executed += 1
                 proposal_step_index = current_step_index
                 current_step_index += 1
@@ -650,7 +685,7 @@ class AgentOrchestrator:
                             message_id=str(uuid.uuid4()),
                             session_id=session.session_id,
                             role="tool",
-                            content=raw_output,
+                            content=_cap_tool_message_content(raw_output),
                             step_index=proposal_step_index,
                             tool_name=canonical_proposal.tool_name,
                             call_id=canonical_proposal.call_id,
@@ -998,7 +1033,7 @@ class AgentOrchestrator:
                     message_id=str(uuid.uuid4()),
                     session_id=session.session_id,
                     role="tool",
-                    content=raw_output,
+                    content=_cap_tool_message_content(raw_output),
                     step_index=pending_step_index,
                     tool_name=pending_tool_name,
                     call_id=pending_call_id,
@@ -1027,7 +1062,7 @@ class AgentOrchestrator:
                 )
             self._store.append_chat_message(tool_msg)
 
-            remaining_budget = max(1, cfg.orchestrator_max_steps - pending_step_index)
+            remaining_budget = max(0, cfg.orchestrator_max_steps - pending_step_index)
             remaining_budget = min(remaining_budget, cfg.orchestrator_max_steps)
 
             return self._run_step_loop(

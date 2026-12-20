@@ -251,7 +251,22 @@ class ProvenanceTracker:
         """
         Compute effective trust level using high-watermark propagation.
 
-        Any UNTRUSTED_EXTERNAL source makes the effective trust UNTRUSTED_EXTERNAL.
+        Contract (direct vs. transitive lineage):
+        - Evaluates the trust_level of the exact ``source_ids`` attached to the
+          action proposal (fail-closed to UNTRUSTED_EXTERNAL if empty or if any
+          referenced source ID is unknown).
+        - ``contributing_sources`` chains are preserved for full forensic lineage
+          via ``get_provenance_chain()``. Intentionally, human-reviewed promotion
+          boundaries (such as a user explicitly acknowledging and submitting a
+          reviewed email draft via ``/api/drafts/{id}/request-send``) register a
+          new ``TRUSTED_USER`` review record linked to the original untrusted
+          sources via ``contributing_sources`` so the proposal can enter
+          ``REQUIRE_APPROVAL`` while retaining immutable lineage to its origin.
+        - Tool outputs generated automatically during agent execution inherit the
+          high-watermark trust of their contributing sources via
+          ``register_tool_output()`` / explicit ``UNTRUSTED_EXTERNAL`` tagging.
+
+        Any UNTRUSTED_EXTERNAL source in ``source_ids`` yields UNTRUSTED_EXTERNAL.
         Returns UNTRUSTED_EXTERNAL if source_ids is empty or any source ID is unknown.
         """
         if not source_ids:
