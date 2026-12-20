@@ -87,3 +87,56 @@
 - **Runtime:** `fastapi>=0.115,<1.0`, `uvicorn[standard]>=0.30,<1.0`, `pydantic>=2.0,<3.0`, `google-genai>=3.8.0,<4.0.0`.
 - **Dev/Test:** `pytest>=8.0,<10.0`, `httpx>=0.27,<1.0`.
 - No vector DBs, embeddings, extra agent frameworks, or unnecessary cloud SDKs in MVP.
+
+---
+
+# Production-Oriented Platform ADRs (`ADR-009`–`ADR-014`)
+
+> **Status:** **APPROVED** by the human project owner on 2026-12-20. Extends `ADR-001`–`ADR-008` without weakening any security invariant.
+
+## ADR-009: Common `StateStore` Interface (SQLite WAL + Firestore) & Outbox/Idempotency Ledger
+- **Status:** IMPLEMENTED (`#13`, PR `#22` squash-merged to `main` @ `ff48762`)
+- **Context:** In-memory dicts lose provenance, approvals, and replay guards on restart and cannot coordinate multiple Cloud Run instances. Additionally, **Firestore transactions alone cannot guarantee exactly-once delivery** to external side-effect APIs (e.g., SMTP/email) if a process crashes or times out after the external call succeeds.
+- **Decision:**
+  - Define a storage-agnostic `StateStore` interface (`src/agentshield/storage.py`) backing provenance, approvals, immutable proposal snapshots, replay guards, audit events, chat sessions/messages, uploaded file metadata, email drafts, auth sessions, and the execution outbox.
+  - Local dev/tests: **SQLite (WAL mode)** with `BEGIN IMMEDIATE` transactions and `0o600` file permissions.
+  - Cloud Run: **Firestore (Native mode)** with `@firestore.transactional` compare-and-swap (lazy optional import).
+  - **Idempotency & Outbox Ledger:** Track external side-effect executions under a unique `idempotency_key` (`proposal_digest` + `approval_id`/`decision_id`) with monotonic states `PENDING_DISPATCH → DISPATCHING → DISPATCHED | FAILED_TERMINAL`. Guarantees at-most-once dispatch claim inside AgentShield and records ambiguous dispatch failures truthfully — never blindly auto-retrying non-idempotent side effects.
+
+## ADR-010: Production Session Authentication, Lifecycle, CSRF & Ownership Isolation
+- **Status:** APPROVED (`#14`)
+- **Context:** A superficial signed cookie alone does not support revocation, idle timeout, rotation, or strong server-side isolation.
+- **Decision:**
+  - Issue cryptographically random opaque session tokens; store **SHA-256 hashes only** in `StateStore`.
+  - Enforce server-side absolute TTL, idle timeout, session rotation on login/re-auth, and explicit logout/revocation.
+  - Cookie flags: `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` (`AGENTSHIELD_COOKIE_SECURE=true` outside explicit local HTTP dev).
+  - Require constant-time per-session CSRF token validation (`X-CSRF-Token`) plus `Origin`/`Referer` check on every state-mutating request.
+  - Bind `(user_id, session_id, agent_id, agent_role)` strictly server-side; enforce ownership checks (`403`) on sessions, files, drafts, and approvals. Never trust caller-supplied identity fields.
+
+## ADR-011: Secure File Uploads & Private Persistent Cloud Run Storage
+- **Status:** APPROVED (`#16`)
+- **Decision:**
+  - Use a `FileStore` interface: isolated local directory (`0o700`, outside `static/`) in dev, and **persistent private Cloud Storage (GCS) bucket** in Cloud Run (never the container filesystem).
+  - Allowlist `.pdf`, `.txt`, `.md`, `.csv`, `.json`; enforce magic-byte/MIME validation, `<= 5 MB` streaming cap, server-generated UUID object keys (no path traversal), and pure-Python `pypdf` extraction with page/character caps (zero shell execution).
+  - Always register extracted content as `SourceType.DOCUMENT` → `TrustLevel.UNTRUSTED_EXTERNAL` + `content_sha256`.
+
+## ADR-012: SSRF-Hardened Controlled Website Retrieval
+- **Status:** APPROVED (`#17`)
+- **Decision:**
+  - Guarded `fetch_webpage` tool: `https://` only, reject userinfo and non-standard ports, explicitly block `localhost`, `*.local`, and `metadata.google.internal`.
+  - Resolve DNS and validate **every** IPv4/IPv6 address (blocking loopback, RFC1918, link-local/`169.254.169.254`, CGNAT, multicast, reserved, and IPv4-mapped IPv6 bypasses).
+  - Disable automatic redirects; re-validate scheme, host, DNS, and IP on every hop (max 3 hops). Enforce `connect=5s`, `read=10s`, `<= 512 KB` streaming cap, and safe HTML-to-text stripping.
+  - Always register fetched output as `SourceType.WEB_PAGE` → `TrustLevel.UNTRUSTED_EXTERNAL` + `content_sha256`.
+
+## ADR-013: Tiered Email Safety (Drafting First, Approval-Gated Idempotent Sending)
+- **Status:** APPROVED (`#18`)
+- **Decision:**
+  - Prioritize safe persisted in-app **`draft_email`** (zero external network traffic).
+  - Gate **`send_email`** behind explicit digest-bound human approval, recipient allowlist support, CRLF header-injection sanitization, and `#13`'s outbox/idempotency ledger to prevent duplicate sends.
+  - Pluggable adapter (`SandboxEmailAdapter` default when credentials unset; SMTP/transactional API via Secret Manager when configured). Full Gmail OAuth inbox integration is explicitly deferred past Release 1 so OAuth verification does not block launch.
+
+## ADR-014: Honest Google Cloud Cost, Quota & Explicit Approval Governance
+- **Status:** APPROVED (`#21`)
+- **Decision:**
+  - Never describe Firestore, Cloud Run, Cloud Storage, Secret Manager, or Gemini API as guaranteed zero-cost.
+  - Before enabling any API, changing billing/IAM, creating cloud resources, or deploying, perform read-only `gcloud` inspection, document exact free quotas, billing requirements, and potential metered charges, and obtain **explicit human project-owner approval**.

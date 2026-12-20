@@ -4,6 +4,27 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-13 (PR `#22`) — Persistent `StateStore` (SQLite WAL + Firestore), Approval FSM & Outbox Ledger
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#22` squash-merged to `main` @ `ff48762301b6864753e9143987d626de7654af1d`; feature branch deleted remotely and locally)
+- **Changed Files (9):** `.env.example`, `src/agentshield/audit.py`, `src/agentshield/authorization.py`, `src/agentshield/config.py`, `src/agentshield/models.py`, `src/agentshield/provenance.py`, `src/agentshield/storage.py`, `tests/test_authorization.py`, `tests/test_storage_persistence.py`.
+- **Verification:** Full WSL `.venv/bin/pytest -v --tb=short` on merged `main` (`ff48762`): **`195 passed, 2 skipped, 0 failed`** (`5 warnings` pre-existing `datetime.utcnow()` in `tests/test_authorization.py`; `2 skipped` = opt-in live Gemini smoke tests). Independent read-only review (`indep-reviewer-2`): **0 Critical / 0 High / 0 Medium** remaining.
+- **Resolved Findings:** Strict `_sanitize_error_summary` allowlist; storage-layer approval FSM (`ALLOWED_APPROVAL_TRANSITIONS`) & insert-only `create_approval_with_snapshot`; zero raw `ActionProposal.arguments` persisted for `BLOCK` decisions; `H-08` post-execution isolation; lazy Firestore SDK init; `MEDIUM-1` initial `PENDING` insert check; `MEDIUM-2` terminal/same-status/identity immutability; `MEDIUM-3` Firestore create-only `append_audit_record`; `L-1` `APPROVED -> CONSUMED` metadata immutability.
+- **Remaining Limitations:** Real Firestore emulator/SDK optimistic-concurrency retry testing remains outstanding (`_FakeFirestoreClient` uses single-lock serialization); `L-2` (cosmetic wording); `L-3` (Firestore `save_approval` update-field parity & legacy `created_at` fallback); stranded outbox reconciliation tooling; raw arguments in `approval_proposals`/`allowed_proposals` and access control on mutable store helpers (deferred to `#14`).
+- **Next Issue:** **`#14`** (`feature/issue-14-session-auth`) — server-side session auth, lifecycle hardening, CSRF protection, and ownership isolation.
+
+---
+
+## PLAN-PROD-001 — Production-Oriented Platform Roadmap (`#13`–`#21`) & ADRs (`ADR-009`–`ADR-014`)
+- **Date:** 2026-12-20
+- **Status:** `READY_FOR_APPROVAL` (planning only — zero `src/` or `tests/` edits, zero cloud mutations, `main` untouched at `1169d92`)
+- **Milestones Created:** `P1: Persistence & Auth Foundation`, `P2: Live Agent & Controlled Tools`, `P3: Conversational UI, Security Audit & Cloud Run`.
+- **GitHub Issues Created (exact sequential IDs):** `#13`–`#21` (execution order: `#13 → #14 → #15 → #16 → #17 → #19 → #18 → #20 → #21`). Existing `#4` remains `OPEN` (`status:blocked`, `GEMINI_API_KEY` unset).
+- **ADRs Recorded:** `ADR-009` (`StateStore` + transactional outbox/idempotency ledger), `ADR-010` (hashed server-side sessions, rotation, idle/abs expiry, CSRF, ownership), `ADR-011` (private persistent GCS uploads, `pypdf` validation), `ADR-012` (SSRF-hardened `fetch_webpage`), `ADR-013` (drafting-first email, approval-gated idempotent sending, Gmail OAuth deferred), `ADR-014` (honest GCP quota/billing/cost governance & explicit owner approval gate).
+- **Next Action:** Awaiting owner approval to create `feature/persistent-state-store` from `main` @ `1169d92` and dispatch Issue `#13` to Claude Code.
+
+---
+
 ## RELEASE-001 — Integration Branch, Issue `#2`/`#10` Completion & GitHub PR Workflow
 - **Date:** 2026-12-19
 - **Status:** `IN_PROGRESS` (PR merging only after full verification on `integrate/mvp-release`)

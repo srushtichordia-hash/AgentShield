@@ -1,16 +1,17 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** `RELEASE-001` — integrating `feat/impl-001-core-gateway` (`9f3ea77`) + `test/review-001-security-suite` (`aa13290`) on `integrate/mvp-release` for PR into `main`.
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Production-Oriented Swarm Execution — `main` @ `ff48762` (PRs `#11`, `#12`, and **`#22`** merged; **195 passed, 2 skipped, 0 failed**). Issue `#13` is `CLOSED`; starting Issue `#14` (`feature/issue-14-session-auth`).
 
 ## Branch Topology
 
 | Branch | Commit SHA | Worktree | Pushed? |
 |---|---|---|---|
-| `main` | `3e2d6ab` | *(remote baseline until PR merges)* | Yes |
-| `feat/impl-001-core-gateway` | `9f3ea77` | `C:\Users\srush\Desktop\AgentShield` | Yes |
+| `main` | `ff48762` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22` merged) |
+| `feat/impl-001-core-gateway` | `9f3ea77` | *(merged history)* | Yes |
 | `test/review-001-security-suite` | `aa13290` | `C:\Users\srush\Desktop\AgentShield-review-001` | Yes |
-| `integrate/mvp-release` | *(PR head)* | `C:\Users\srush\Desktop\AgentShield` | Yes (PR → `main`) |
+| `integrate/mvp-release` | `c63ac02` | *(merged history)* | Yes |
+| `feat/light-minimal-ui` | `80fd90e` | *(merged history)* | Yes |
 
 ## GitHub Repository & Workflow
 
@@ -33,7 +34,31 @@
 | **M4: Testing and Security Validation** | `#7` | Perform independent security and code review of `IMPL-001` backend (`REVIEW-001`) | `agent:opencode` | `CLOSED` (`status:verified-local`) | `REVIEW-001` |
 | **M4: Testing and Security Validation** | `#8` | Build adversarial Pytest security test suite covering `T-01`..`T-07` | `agent:opencode` | `CLOSED` (`status:verified-local`) | `REVIEW-001` |
 | **M5: Frontend, Deployment and Demo** | `#9` | Build minimal static HTML/JS demonstration dashboard (`IMPL-002`) | `agent:claude-code` | `CLOSED` (`status:verified-local` — `d9117af` / `eaf7aec`, 147/147 green) | `IMPL-002` |
-| **M5: Frontend, Deployment and Demo** | `#10` | Prepare Cloud Run Dockerfile, deployment runbook, and threat-model citation audit (`DEPLOY-001`) | `agent:hermes` | `READY_IN_PR` (`Dockerfile`, `.dockerignore`, `docs/deploy-cloud-run.md`, verified citations) | `DEPLOY-001` |
+| **M5: Frontend, Deployment and Demo** | `#10` | Prepare Cloud Run Dockerfile, deployment runbook, and threat-model citation audit (`DEPLOY-001`) | `agent:hermes` | `CLOSED` (`status:verified-local` — PR `#11`) | `DEPLOY-001` |
+
+### Production-Oriented Roadmap (Exact Execution Sequence)
+
+> **First Product Vertical Slice Milestone:** Authenticated user opens AgentShield → enters natural-language task → Gemini proposes tool call(s) → AgentShield independently evaluates → authorized tools execute, unsafe calls block, sensitive actions pause for digest-bound human approval → results & security explanations appear inline in conversation → redacted audit events persist.
+
+| Order | Issue | Milestone | Title | Branch | Owner / Reviewer | Depends On | Status |
+|---|---|---|---|---|---|---|---|
+| **1** | `#13` | `P1` | Persistent `StateStore` (SQLite WAL + Firestore) + idempotency/outbox ledger | `feature/persistent-state-store` *(deleted post-merge)* | Swarm (`storage-fsm-2`, `test-hardener`, `indep-reviewer-2`) | `main` @ `1169d92` | `CLOSED` (PR `#22` @ `ff48762`, **195 passed, 2 skipped, 0 failed**) |
+| **2** | `#14` | `P1` | Server-side session auth, lifecycle hardening, CSRF & ownership isolation | `feature/issue-14-session-auth` | Swarm (`auth-impl`, `auth-tests`, `auth-reviewer`) | `#13` | `IN_PROGRESS` |
+| **3** | `#15` | `P2` | Multi-step conversational Gemini agent orchestrator (mandatory mediation) | `feature/agent-orchestrator` | Claude Code / OpenCode | `#13`, `#14`, `#4` (live) | `BACKLOG` |
+| **4** | `#16` | `P2` | Secure file upload, private GCS storage & untrusted document tool | `feature/file-upload-tool` | Claude Code / OpenCode | `#13`, `#14`, `#15` | `BACKLOG` |
+| **5** | `#17` | `P2` | SSRF-hardened controlled website retrieval tool (`fetch_webpage`) | `feature/ssrf-safe-web-tool` | Claude Code / OpenCode | `#13`, `#15` | `BACKLOG` |
+| **6** | `#19` | `P3` | Conversational AgentShield workspace UI (chat, upload, inline approvals) | `feature/chat-workspace-ui` | Claude Code / OpenCode | `#15`, `#16`, `#17` | `BACKLOG` |
+| **7** | `#18` | `P2` | Safe email drafting (`draft_email`) & approval-gated idempotent sending | `feature/safe-email-tool` | Claude Code / OpenCode | `#13`, `#14`, `#15` | `BACKLOG` |
+| **8** | `#20` | `P3` | Independent OpenCode adversarial security review & regression suite | `test/prod-security-audit` | OpenCode | `#13`–`#19` | `BACKLOG` |
+| **9** | `#21` | `P3` | Google Cloud Run deployment (Secret Manager, Firestore, private GCS) | `feature/cloud-run-deploy` | Antigravity + Owner gate | `#20`, `#4`, `gcloud`, approval | `BLOCKED (prereqs/approval)` |
+
+### Next Branch Plan — Issue `#13` (`feature/persistent-state-store`)
+- **Base:** `main` @ `1169d92` (clean working tree)
+- **Branch:** `feature/persistent-state-store`
+- **Claude Code Allowed Scope:** `src/agentshield/storage.py`, minimal wiring in `config.py`, `provenance.py`, `authorization.py`, `audit.py`, `app.py`, `.env.example`
+- **Forbidden:** `tests/**`, `AGENTS.md`, `CLAUDE.md`, `coordination/*`, `docs/*`, cloud mutations
+- **OpenCode Review Scope:** Read-only audit of `src/agentshield/**` + adversarial restart/concurrency/outbox tests in `tests/test_storage_persistence.py`
+- **Merge Gate:** All `147` existing tests + new persistence/concurrency/outbox tests pass, zero unresolved Critical/High findings, PR squash-merged with `Closes #13`.
 
 ## Team & Verified Invocation Matrix
 
