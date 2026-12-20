@@ -14,6 +14,19 @@ from .email_tool import (
 )
 
 _STATIC_DIR = (Path(__file__).parent / "static").resolve()
+_VALID_BOOTSTRAP_AGENT_ROLES = ("assistant", "analyst", "researcher", "system", "admin")
+
+
+def _has_control_or_whitespace(value: str) -> bool:
+    """Return True if value contains ASCII/C1 control chars, Unicode line separators, or whitespace."""
+    return any(
+        ord(ch) < 0x20
+        or ord(ch) == 0x7F
+        or (0x80 <= ord(ch) <= 0x9F)
+        or ch.isspace()
+        or ch in "\u2028\u2029\u0085"
+        for ch in value
+    )
 
 
 def _validate_int_range(name: str, value: object, min_val: int, max_val: int) -> int:
@@ -198,6 +211,10 @@ class Config:
     auth_dev_demo_login: bool = False
     auth_allowed_origins: Tuple[str, ...] = ()
     auth_require_origin_on_login: bool = False
+    bootstrap_username: Optional[str] = None
+    bootstrap_password: Optional[str] = field(default=None, repr=False)
+    bootstrap_agent_id: str = "assistant-001"
+    bootstrap_agent_role: str = "assistant"
 
     # Conversational agent orchestrator (Issue #15)
     orchestrator_max_steps: int = 5
@@ -396,6 +413,68 @@ class Config:
                     "AGENTSHIELD_SMTP_HOST must be set when AGENTSHIELD_EMAIL_BACKEND='smtp'."
                 )
 
+        # Optional startup bootstrap user (fail closed; never strip before checking)
+        bootstrap_username = self.bootstrap_username
+        if bootstrap_username is not None:
+            if not isinstance(bootstrap_username, str):
+                raise ValueError("AGENTSHIELD_BOOTSTRAP_USERNAME must be a string.")
+            if bootstrap_username == "":
+                bootstrap_username = None
+        object.__setattr__(self, "bootstrap_username", bootstrap_username)
+
+        bootstrap_password = self.bootstrap_password
+        if bootstrap_password is not None:
+            if not isinstance(bootstrap_password, str):
+                raise ValueError("AGENTSHIELD_BOOTSTRAP_PASSWORD must be a string.")
+            if bootstrap_password == "":
+                bootstrap_password = None
+        object.__setattr__(self, "bootstrap_password", bootstrap_password)
+
+        if (bootstrap_username is None) != (bootstrap_password is None):
+            raise ValueError(
+                "AGENTSHIELD_BOOTSTRAP_USERNAME and AGENTSHIELD_BOOTSTRAP_PASSWORD "
+                "must both be set or both be unset."
+            )
+
+        if bootstrap_username is not None:
+            if not (1 <= len(bootstrap_username) <= 128) or _has_control_or_whitespace(
+                bootstrap_username
+            ):
+                raise ValueError(
+                    "AGENTSHIELD_BOOTSTRAP_USERNAME must be 1..128 characters with no "
+                    "control characters or whitespace."
+                )
+
+        if bootstrap_password is not None:
+            if (
+                not (12 <= len(bootstrap_password) <= 512)
+                or "\x00" in bootstrap_password
+                or not bootstrap_password.strip()
+            ):
+                raise ValueError(
+                    "AGENTSHIELD_BOOTSTRAP_PASSWORD must be 12..512 characters, "
+                    "not whitespace-only, with no NUL bytes."
+                )
+
+        if (
+            not isinstance(self.bootstrap_agent_id, str)
+            or not (1 <= len(self.bootstrap_agent_id) <= 128)
+            or _has_control_or_whitespace(self.bootstrap_agent_id)
+        ):
+            raise ValueError(
+                "AGENTSHIELD_BOOTSTRAP_AGENT_ID must be 1..128 characters with no "
+                "control characters or whitespace."
+            )
+
+        if (
+            not isinstance(self.bootstrap_agent_role, str)
+            or self.bootstrap_agent_role not in _VALID_BOOTSTRAP_AGENT_ROLES
+        ):
+            raise ValueError(
+                "AGENTSHIELD_BOOTSTRAP_AGENT_ROLE must be one of "
+                f"{', '.join(_VALID_BOOTSTRAP_AGENT_ROLES)}."
+            )
+
 
 def load_config() -> Config:
     """Load configuration from environment variables."""
@@ -435,6 +514,13 @@ def load_config() -> Config:
     auth_require_origin_on_login = _parse_bool_env(
         "AGENTSHIELD_REQUIRE_ORIGIN_ON_LOGIN", False
     )
+
+    raw_bootstrap_username = os.environ.get("AGENTSHIELD_BOOTSTRAP_USERNAME")
+    bootstrap_username = None if not raw_bootstrap_username else raw_bootstrap_username
+    raw_bootstrap_password = os.environ.get("AGENTSHIELD_BOOTSTRAP_PASSWORD")
+    bootstrap_password = None if not raw_bootstrap_password else raw_bootstrap_password
+    bootstrap_agent_id = os.environ.get("AGENTSHIELD_BOOTSTRAP_AGENT_ID", "assistant-001")
+    bootstrap_agent_role = os.environ.get("AGENTSHIELD_BOOTSTRAP_AGENT_ROLE", "assistant")
 
     try:
         orchestrator_max_steps = int(
@@ -608,6 +694,10 @@ def load_config() -> Config:
         auth_dev_demo_login=auth_dev_demo_login,
         auth_allowed_origins=auth_allowed_origins,
         auth_require_origin_on_login=auth_require_origin_on_login,
+        bootstrap_username=bootstrap_username,
+        bootstrap_password=bootstrap_password,
+        bootstrap_agent_id=bootstrap_agent_id,
+        bootstrap_agent_role=bootstrap_agent_role,
         orchestrator_max_steps=orchestrator_max_steps,
         gemini_timeout_seconds=gemini_timeout_seconds,
         gemini_max_retries=gemini_max_retries,
