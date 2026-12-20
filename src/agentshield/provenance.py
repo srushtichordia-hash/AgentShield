@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from .models import SourceRecord, SourceType, TrustLevel
 from .config import config
+from .storage import SQLiteStateStore, StateStore, StoreMapView, default_state_store
 
 
 class ProvenanceTracker:
@@ -19,9 +20,26 @@ class ProvenanceTracker:
     and tool outputs default to UNTRUSTED_EXTERNAL.
     """
 
-    def __init__(self) -> None:
-        self._sources: Dict[str, SourceRecord] = {}
-        self._provenance_chain: Dict[str, List[str]] = {}  # source_id -> contributing source_ids
+    def __init__(self, state_store: Optional[StateStore] = None) -> None:
+        self._store: StateStore = (
+            state_store if state_store is not None else SQLiteStateStore(":memory:")
+        )
+        self._sources: StoreMapView = StoreMapView(
+            get_fn=self._store.get_source,
+            set_fn=lambda _sid, record: self._store.save_source(record),
+            del_fn=self._store.delete_source,
+            iter_keys_fn=lambda: [r.source_id for r in self._store.list_sources()],
+            len_fn=lambda: len(self._store.list_sources()),
+            clear_fn=self._store.clear_sources,
+        )
+        self._provenance_chain: StoreMapView = StoreMapView(
+            get_fn=self._store.get_provenance_chain,
+            set_fn=self._store.save_provenance_chain,
+            del_fn=self._store.delete_provenance_chain,
+            iter_keys_fn=lambda: list(self._store.list_provenance_chains().keys()),
+            len_fn=lambda: len(self._store.list_provenance_chains()),
+            clear_fn=self._store.clear_provenance_chains,
+        )
 
     def register_source(
         self,
@@ -60,10 +78,10 @@ class ProvenanceTracker:
             content_sha256=content_sha256,
         )
 
-        self._sources[record.source_id] = record
+        self._store.save_source(record)
 
         if contributing_sources:
-            self._provenance_chain[record.source_id] = contributing_sources
+            self._store.save_provenance_chain(record.source_id, list(contributing_sources))
 
         return record
 
@@ -117,11 +135,16 @@ class ProvenanceTracker:
 
     def get_source(self, source_id: str) -> Optional[SourceRecord]:
         """Get a source record by ID."""
-        return self._sources.get(source_id)
+        return self._store.get_source(source_id)
 
     def get_sources(self, source_ids: List[str]) -> List[SourceRecord]:
         """Get multiple source records by IDs."""
-        return [self._sources[sid] for sid in source_ids if sid in self._sources]
+        records: List[SourceRecord] = []
+        for sid in source_ids:
+            record = self._store.get_source(sid)
+            if record is not None:
+                records.append(record)
+        return records
 
     def compute_effective_trust(self, source_ids: List[str]) -> TrustLevel:
         """
@@ -135,7 +158,7 @@ class ProvenanceTracker:
 
         min_trust = TrustLevel.TRUSTED_SYSTEM
         for sid in source_ids:
-            source = self._sources.get(sid)
+            source = self._store.get_source(sid)
             if source is None:
                 # Missing provenance defaults to untrusted
                 return TrustLevel.UNTRUSTED_EXTERNAL
@@ -156,8 +179,9 @@ class ProvenanceTracker:
                 return
             visited.add(sid)
             chain.append(sid)
-            if sid in self._provenance_chain:
-                for contrib in self._provenance_chain[sid]:
+            contributors = self._store.get_provenance_chain(sid)
+            if contributors:
+                for contrib in contributors:
                     collect(contrib)
 
         collect(source_id)
@@ -200,4 +224,4 @@ class ProvenanceTracker:
 
 
 # Global provenance tracker instance
-provenance_tracker = ProvenanceTracker()
+provenance_tracker = ProvenanceTracker(state_store=default_state_store)

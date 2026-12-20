@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional
 
 from .models import AuditRecord, DecisionType, RiskLevel, TrustLevel
 from .config import config
+from .storage import StateStore, default_state_store
 
 
 class AuditLogger:
@@ -20,8 +21,14 @@ class AuditLogger:
     but zero PII/secrets exposure (field names, types, lengths only).
     """
 
-    def __init__(self, log_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        log_path: Optional[str] = None,
+        state_store: Optional[StateStore] = None,
+    ) -> None:
         self._log_path = log_path or config.audit_log_path
+        self._initial_log_path = self._log_path
+        self._store: Optional[StateStore] = state_store
         self._lock = threading.Lock()
         self._ensure_log_directory()
 
@@ -143,6 +150,8 @@ class AuditLogger:
                     os.chmod(self._log_path, 0o600)
                 except OSError:
                     pass
+            if self._store is not None and self._log_path == self._initial_log_path:
+                self._store.append_audit_record(record)
 
     def read_entries(self, limit: int = 100) -> List[AuditRecord]:
         """
@@ -154,6 +163,9 @@ class AuditLogger:
         Returns:
             List of AuditRecord objects, newest first
         """
+        if self._store is not None and self._log_path == self._initial_log_path:
+            return self._store.list_audit_records(limit)
+
         if not os.path.exists(self._log_path):
             return []
 
@@ -175,4 +187,4 @@ class AuditLogger:
 
 
 # Global audit logger instance
-audit_logger = AuditLogger()
+audit_logger = AuditLogger(state_store=default_state_store)

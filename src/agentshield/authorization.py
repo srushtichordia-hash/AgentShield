@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hmac
 import logging
 import threading
 from datetime import datetime, timezone
@@ -16,6 +17,7 @@ from .models import (
     ApprovalStatus,
     AuthorizationDecision,
     DecisionType,
+    OutboxStatus,
     PolicyResult,
     RiskAssessment,
     RiskLevel,
@@ -26,6 +28,7 @@ from .provenance import provenance_tracker
 from .policy import policy_engine
 from .risk import risk_engine
 from .audit import audit_logger
+from .storage import SQLiteStateStore, StateStore, StoreMapView, default_state_store
 from .tools import (
     read_document,
     send_email,
@@ -99,16 +102,50 @@ class AuthorizationLayer:
     - Manages ApprovalRequest store with single-use transitions
     - Revalidates before EVERY execution (ALLOW and post-approval)
     - Records every decision and outcome via AuditLogger
+
+    Persistence Confidentiality Boundary:
+    - `audit_records` & `execution_outbox`: strictly redacted (never raw
+      arguments, PII, or secrets; only digests, lengths/types, and allowlisted
+      error codes).
+    - `BLOCK` decisions (policy/risk blocks and all fail-closed paths): zero raw
+      `ActionProposal.arguments` persisted anywhere in `StateStore` (not in
+      `canonical_proposals`, `approval_proposals`, or `allowed_proposals`).
+    - `approval_proposals` (`REQUIRE_APPROVAL` only) & `allowed_proposals`
+      (`ALLOW` only, popped on execution): intentionally retain raw
+      `ActionProposal.arguments` so pre-execution digest verification and
+      guarded tool invocation survive restarts; access control, tenant
+      isolation, and retention belong to Issue #14.
     """
 
-    def __init__(self) -> None:
-        self._approvals: Dict[str, ApprovalRequest] = {}
-        self._approval_proposals: Dict[str, ActionProposal] = {}  # approval_id -> deep-copied proposal snapshot
-        self._allowed_proposals: Dict[str, ActionProposal] = {}  # decision_id -> immutable ALLOW snapshot
-        self._executed_allow_decisions: set[str] = set()  # decision_id -> already-executed ALLOW guard
-        self._canonical_proposals: Dict[str, ActionProposal] = {}  # decision_id -> evaluated canonical proposal
+    def __init__(self, state_store: Optional[StateStore] = None) -> None:
+        self._store: StateStore = (
+            state_store if state_store is not None else SQLiteStateStore(":memory:")
+        )
+        self._approvals: StoreMapView = StoreMapView(
+            get_fn=self._store.get_approval,
+            set_fn=lambda _aid, approval: self._store.save_approval(approval),
+            del_fn=self._store.delete_approval,
+            iter_keys_fn=lambda: [a.approval_id for a in self._store.list_approvals()],
+            len_fn=lambda: len(self._store.list_approvals()),
+            clear_fn=self._store.clear_approvals,
+        )
+        self._approval_proposals: StoreMapView = StoreMapView(
+            get_fn=self._store.get_approval_proposal,
+            set_fn=self._store.save_approval_proposal,
+            del_fn=self._store.delete_approval_proposal,
+            iter_keys_fn=lambda: list(self._store.list_approval_proposals().keys()),
+            len_fn=lambda: len(self._store.list_approval_proposals()),
+            clear_fn=self._store.clear_approval_proposals,
+        )
         self._lock = threading.RLock()
-        self._agent_registry: Dict[str, Dict[str, Any]] = {}  # agent_id -> {role, session_info}
+        self._agent_registry: StoreMapView = StoreMapView(
+            get_fn=self._store.get_agent,
+            set_fn=self._store.save_agent,
+            del_fn=self._store.delete_agent,
+            iter_keys_fn=lambda: list(self._store.list_agents().keys()),
+            len_fn=lambda: len(self._store.list_agents()),
+            clear_fn=self._store.clear_agents,
+        )
 
     # ========================================================================
     # Agent Registry (server-side identity, never self-asserted)
@@ -122,22 +159,25 @@ class AuthorizationLayer:
     ) -> None:
         """Register an agent with known role (server-side)."""
         with self._lock:
-            self._agent_registry[agent_id] = {
-                "role": role,
-                "session_info": session_info or {},
-                "registered_at": datetime.now(timezone.utc),
-            }
+            self._store.save_agent(
+                agent_id,
+                {
+                    "role": role,
+                    "session_info": session_info or {},
+                    "registered_at": datetime.now(timezone.utc),
+                },
+            )
 
     def get_agent_role(self, agent_id: str) -> Optional[str]:
         """Get agent role from server-side registry."""
         with self._lock:
-            info = self._agent_registry.get(agent_id)
+            info = self._store.get_agent(agent_id)
             return info["role"] if info else None
 
     def is_known_agent(self, agent_id: str) -> bool:
         """Check if agent is registered."""
         with self._lock:
-            return agent_id in self._agent_registry
+            return self._store.get_agent(agent_id) is not None
 
     # ========================================================================
     # Proposal Digest Computation (canonical, immutable)
@@ -176,15 +216,19 @@ class AuthorizationLayer:
         self,
         proposal: ActionProposal,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
-        """Evaluate a proposal and return both the evaluated canonical proposal and decision."""
-        decision = self.evaluate_proposal(proposal)
-        with self._lock:
-            canonical = self._canonical_proposals.get(decision.decision_id)
-        if canonical is None:
+        """Evaluate a proposal and return (canonical_proposal, decision) from memory.
+
+        Does not write or read `canonical_proposals` in `StateStore`; blocked
+        proposals never persist raw `ActionProposal.arguments`.
+        """
+        # Honor instance-level monkeypatches of evaluate_proposal (e.g., tests).
+        if "evaluate_proposal" in self.__dict__:
+            decision = self.evaluate_proposal(proposal)
             canonical = proposal.model_copy(
                 update={"proposal_digest": decision.proposal_digest}
             )
-        return canonical, decision
+            return canonical, decision
+        return self._evaluate_proposal_internal(proposal)
 
     def evaluate_proposal(
         self,
@@ -206,10 +250,28 @@ class AuthorizationLayer:
         Returns:
             AuthorizationDecision with decision, explanation, and approval_id if pending
         """
+        _canonical_proposal, decision = self._evaluate_proposal_internal(proposal)
+        return decision
+
+    def _evaluate_proposal_internal(
+        self,
+        proposal: ActionProposal,
+    ) -> Tuple[ActionProposal, AuthorizationDecision]:
+        """Evaluate a proposal and return (canonical_proposal, decision) directly from memory.
+
+        Persistence confidentiality boundary:
+        - `BLOCK` decisions (policy/risk and all fail-closed paths) persist zero
+          raw `ActionProposal.arguments` in `StateStore`.
+        - `REQUIRE_APPROVAL` persists its immutable snapshot only in
+          `approval_proposals` (never redundantly in `canonical_proposals`).
+        - `ALLOW` persists its snapshot only in `allowed_proposals` (popped on
+          execution; never redundantly in `canonical_proposals`).
+        - `audit_records` are strictly redacted by `AuditLogger`.
+        """
         try:
             # 1. Verify agent identity server-side
             if not self.is_known_agent(proposal.agent_id):
-                return self._create_block_decision(
+                return self._create_block_decision_with_canonical(
                     proposal,
                     "fail_closed_unknown_agent",
                     f"Unknown agent: {proposal.agent_id}",
@@ -220,7 +282,7 @@ class AuthorizationLayer:
             # Get server-side role (ignore self-asserted)
             server_role = self.get_agent_role(proposal.agent_id)
             if not server_role:
-                return self._create_block_decision(
+                return self._create_block_decision_with_canonical(
                     proposal,
                     "fail_closed_no_role",
                     f"No role registered for agent: {proposal.agent_id}",
@@ -256,7 +318,7 @@ class AuthorizationLayer:
                 try:
                     arg_schema(**proposal.arguments)
                 except ValidationError:
-                    return self._create_block_decision(
+                    return self._create_block_decision_with_canonical(
                         canonical_proposal,
                         "fail_closed_invalid_arguments",
                         f"Invalid arguments schema for tool '{proposal.tool_name}'",
@@ -316,19 +378,21 @@ class AuthorizationLayer:
                 explanation=explanation,
             )
 
-            # 9. Handle REQUIRE_APPROVAL - create approval request
+            # 9. Persist snapshots only when needed for restart-safe revalidation:
+            #    - REQUIRE_APPROVAL -> approval_proposals (atomic with approval row)
+            #    - ALLOW -> allowed_proposals (popped on execution)
+            #    - BLOCK -> nothing persisted (zero raw arguments in StateStore)
             approval_id = None
             if final_decision == DecisionType.REQUIRE_APPROVAL:
                 approval_id = self._create_approval_request(decision, canonical_proposal)
                 decision = decision.model_copy(update={"approval_id": approval_id})
             elif final_decision == DecisionType.ALLOW:
                 with self._lock:
-                    self._allowed_proposals[decision.decision_id] = copy.deepcopy(canonical_proposal)
+                    self._store.save_allowed_proposal(
+                        decision.decision_id, copy.deepcopy(canonical_proposal)
+                    )
 
-            with self._lock:
-                self._canonical_proposals[decision.decision_id] = copy.deepcopy(canonical_proposal)
-
-            # 10. Audit the decision (not executed yet)
+            # 10. Audit the decision (not executed yet; strictly redacted by AuditLogger)
             audit_logger.log_decision(
                 decision_id=decision.decision_id,
                 proposal_digest=proposal_digest,
@@ -347,11 +411,11 @@ class AuthorizationLayer:
                 approval_id=approval_id,
             )
 
-            return decision
+            return canonical_proposal, decision
 
         except Exception as e:
             # FAIL CLOSED on any error (sanitized — no raw exception message leaked)
-            return self._create_block_decision(
+            return self._create_block_decision_with_canonical(
                 proposal,
                 "fail_closed_exception",
                 f"Evaluation error ({type(e).__name__})",
@@ -422,7 +486,25 @@ class AuthorizationLayer:
         risk_level: RiskLevel,
         risk_factors: List[str],
     ) -> AuthorizationDecision:
-        """Create a BLOCK decision (fail-closed path)."""
+        """Create a BLOCK decision (fail-closed path; never persists raw arguments)."""
+        _canonical_proposal, decision = self._create_block_decision_with_canonical(
+            proposal,
+            matched_rule,
+            reason,
+            risk_level,
+            risk_factors,
+        )
+        return decision
+
+    def _create_block_decision_with_canonical(
+        self,
+        proposal: ActionProposal,
+        matched_rule: str,
+        reason: str,
+        risk_level: RiskLevel,
+        risk_factors: List[str],
+    ) -> Tuple[ActionProposal, AuthorizationDecision]:
+        """Create a BLOCK decision and canonical proposal without persisting raw arguments."""
         # Compute digest even for blocked proposals (using UNTRUSTED_EXTERNAL as safe default)
         canonical_proposal = ActionProposal(
             proposal_id=proposal.proposal_id,
@@ -461,7 +543,7 @@ class AuthorizationLayer:
             explanation=f"BLOCKED: {reason}",
         )
 
-        # Audit the block
+        # Audit the block (strictly redacted by AuditLogger; zero raw arguments persisted)
         audit_logger.log_decision(
             decision_id=decision.decision_id,
             proposal_digest=proposal_digest,
@@ -479,10 +561,7 @@ class AuthorizationLayer:
             explanation=decision.explanation,
         )
 
-        with self._lock:
-            self._canonical_proposals[decision.decision_id] = copy.deepcopy(canonical_proposal)
-
-        return decision
+        return canonical_proposal, decision
 
     # ========================================================================
     # Approval Management (single-use transitions)
@@ -502,21 +581,22 @@ class AuthorizationLayer:
         )
 
         with self._lock:
-            self._approvals[approval.approval_id] = approval
-            # Deep copy for immutable snapshot
-            self._approval_proposals[approval.approval_id] = copy.deepcopy(proposal_snapshot)
+            # Deep copy for immutable snapshot, atomically persisted with approval
+            self._store.create_approval_with_snapshot(
+                approval, copy.deepcopy(proposal_snapshot)
+            )
 
         return approval.approval_id
 
     def get_approval(self, approval_id: str) -> Optional[ApprovalRequest]:
         """Get approval request by ID."""
         with self._lock:
-            return self._approvals.get(approval_id)
+            return self._store.get_approval(approval_id)
 
     def list_approvals(self) -> List[ApprovalRequest]:
         """List all approval requests."""
         with self._lock:
-            return list(self._approvals.values())
+            return self._store.list_approvals()
 
     def process_approval_decision(
         self,
@@ -529,102 +609,77 @@ class AuthorizationLayer:
         """
         Process an approval decision (approve/deny).
 
-        Single-use transitions:
+        Single-use transitions via atomic store compare-and-swap:
         - PENDING -> APPROVED -> CONSUMED (on execute)
         - PENDING -> DENIED (terminal)
 
         Replaying CONSUMED/DENIED or mismatched digest -> BLOCK + audit.
         """
-        with self._lock:
-            approval = self._approvals.get(approval_id)
-            if not approval:
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "approval_not_found",
-                    f"Approval not found: {approval_id}",
-                )
+        if decision not in ("approve", "deny"):
+            return self._create_block_decision_from_approval(
+                approval_id,
+                "invalid_decision",
+                f"Invalid decision: {decision}",
+            )
 
-            # Check current status - terminal states cannot transition
-            if approval.status in (ApprovalStatus.DENIED, ApprovalStatus.CONSUMED):
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "approval_replay_blocked",
-                    f"Cannot replay {approval.status.value} approval",
-                )
+        new_status = ApprovalStatus.APPROVED if decision == "approve" else ApprovalStatus.DENIED
+        ok, updated_approval, reason_code = self._store.transition_approval_status(
+            approval_id,
+            expected_status=ApprovalStatus.PENDING,
+            new_status=new_status,
+            expected_digest=expected_proposal_digest,
+            reviewer=reviewer,
+            reviewed_at=datetime.now(timezone.utc),
+            note=note,
+        )
 
-            if approval.status != ApprovalStatus.PENDING:
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "approval_invalid_state",
-                    f"Approval in invalid state: {approval.status.value}",
-                )
-
-            # Verify proposal digest if provided (check is not None so "" cannot bypass)
-            if expected_proposal_digest is not None and expected_proposal_digest != approval.proposal_digest:
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "proposal_digest_mismatch",
-                    f"Proposal digest mismatch: expected {approval.proposal_digest[:16]}..., got {expected_proposal_digest[:16]}...",
-                )
-
-            # Get proposal snapshot
-            proposal_snapshot = self._approval_proposals.get(approval_id)
-            if not proposal_snapshot:
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "proposal_snapshot_missing",
-                    "Proposal snapshot not found",
-                )
-
-            # Process decision
-            if decision == "approve":
-                # Update approval status
-                updated_approval = ApprovalRequest(
-                    approval_id=approval.approval_id,
-                    decision_id=approval.decision_id,
-                    proposal_id=approval.proposal_id,
-                    proposal_digest=approval.proposal_digest,
-                    status=ApprovalStatus.APPROVED,
-                    reviewer=reviewer,
-                    reviewed_at=datetime.now(timezone.utc),
-                    note=note,
-                )
-                self._approvals[approval_id] = updated_approval
-
-                # Execute the approved action using an immutable copy of the snapshot
-                return self._execute_approved_action(
-                    approval_id,
-                    copy.deepcopy(proposal_snapshot),
-                    updated_approval,
-                )
-
-            elif decision == "deny":
-                # Update approval status to DENIED (terminal)
-                updated_approval = ApprovalRequest(
-                    approval_id=approval.approval_id,
-                    decision_id=approval.decision_id,
-                    proposal_id=approval.proposal_id,
-                    proposal_digest=approval.proposal_digest,
-                    status=ApprovalStatus.DENIED,
-                    reviewer=reviewer,
-                    reviewed_at=datetime.now(timezone.utc),
-                    note=note,
-                )
-                self._approvals[approval_id] = updated_approval
-
-                # Create BLOCK decision for audit
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "approval_denied",
-                    f"Approval denied by {reviewer or 'reviewer'}",
-                )
-
+        if not ok:
+            if reason_code == "approval_not_found":
+                human_reason = f"Approval not found: {approval_id}"
+            elif reason_code == "approval_replay_blocked":
+                status_label = updated_approval.status.value if updated_approval else "terminal"
+                human_reason = f"Cannot replay {status_label} approval"
+            elif reason_code == "proposal_digest_mismatch":
+                if updated_approval is not None and expected_proposal_digest is not None:
+                    human_reason = (
+                        f"Proposal digest mismatch: expected "
+                        f"{updated_approval.proposal_digest[:16]}..., "
+                        f"got {expected_proposal_digest[:16]}..."
+                    )
+                else:
+                    human_reason = "Proposal digest mismatch"
             else:
-                return self._create_block_decision_from_approval(
-                    approval_id,
-                    "invalid_decision",
-                    f"Invalid decision: {decision}",
-                )
+                status_label = updated_approval.status.value if updated_approval else "unknown"
+                human_reason = f"Approval in invalid state: {status_label}"
+            return self._create_block_decision_from_approval(
+                approval_id,
+                reason_code,
+                human_reason,
+            )
+
+        if decision == "deny":
+            return self._create_block_decision_from_approval(
+                approval_id,
+                "approval_denied",
+                f"Approval denied by {reviewer or 'reviewer'}",
+            )
+
+        # Fetch canonical snapshot from store (sees any store-level tampering)
+        proposal_snapshot = self._store.get_approval_proposal(approval_id)
+        if proposal_snapshot is None or updated_approval is None:
+            self._mark_approval_consumed(approval_id)
+            return self._create_block_decision_from_approval(
+                approval_id,
+                "proposal_snapshot_missing",
+                "Proposal snapshot not found",
+            )
+
+        # Execute the approved action using an immutable copy of the snapshot
+        return self._execute_approved_action(
+            approval_id,
+            copy.deepcopy(proposal_snapshot),
+            updated_approval,
+        )
 
     def _execute_approved_action(
         self,
@@ -670,7 +725,7 @@ class AuthorizationLayer:
             )
             current_digest = canonical_proposal.compute_digest()
 
-            if current_digest != approval.proposal_digest:
+            if not hmac.compare_digest(current_digest, approval.proposal_digest):
                 # Digest mismatch - proposal changed since approval
                 self._mark_approval_consumed(approval_id)
                 return self._create_block_decision_from_approval(
@@ -752,10 +807,7 @@ class AuthorizationLayer:
         effective_trust: TrustLevel,
         server_role: str,
     ) -> AuthorizationDecision:
-        """Execute the actual tool with capability token."""
-        # Create capability token
-        capability_token = _create_capability_token(approval.proposal_digest, proposal.tool_name)
-
+        """Execute the actual tool with capability token and outbox dispatch claim."""
         tool_func = _TOOL_FUNCS.get(proposal.tool_name)
         if not tool_func:
             self._mark_approval_consumed(approval.approval_id)
@@ -778,6 +830,26 @@ class AuthorizationLayer:
                     f"Invalid arguments schema for tool '{proposal.tool_name}'",
                 )
 
+        # Atomic outbox claim (prevents duplicate dispatch inside AgentShield)
+        outbox_key = f"approval:{approval.approval_id}:{approval.proposal_digest}"
+        claimed, _existing = self._store.claim_outbox_dispatch(
+            idempotency_key=outbox_key,
+            proposal_digest=approval.proposal_digest,
+            tool_name=proposal.tool_name,
+            approval_id=approval.approval_id,
+            decision_id=approval.decision_id,
+        )
+        if not claimed:
+            self._mark_approval_consumed(approval.approval_id)
+            return self._create_block_decision_from_approval(
+                approval.approval_id,
+                "outbox_duplicate_dispatch_blocked",
+                "Duplicate dispatch blocked by outbox idempotency ledger",
+            )
+
+        # Create capability token
+        capability_token = _create_capability_token(approval.proposal_digest, proposal.tool_name)
+
         # Execute tool (separate execution outcome from audit persistence per H-08)
         tool_executed = False
         try:
@@ -788,6 +860,14 @@ class AuthorizationLayer:
             )
             tool_executed = True
         except PermissionError:
+            try:
+                self._store.complete_outbox_dispatch(
+                    outbox_key,
+                    OutboxStatus.FAILED_TERMINAL,
+                    error_summary="PermissionError",
+                )
+            except Exception as outbox_exc:
+                logger.error("Outbox failure update failed (%s)", type(outbox_exc).__name__)
             self._mark_approval_consumed(approval.approval_id)
             return self._create_block_decision_from_approval(
                 approval.approval_id,
@@ -795,6 +875,15 @@ class AuthorizationLayer:
                 "Capability token verification failed",
             )
         except Exception as e:
+            # Ambiguous side-effect outcome: mark DELIVERY_UNKNOWN and never retry blindly
+            try:
+                self._store.complete_outbox_dispatch(
+                    outbox_key,
+                    OutboxStatus.DELIVERY_UNKNOWN,
+                    error_summary=type(e).__name__,
+                )
+            except Exception as outbox_exc:
+                logger.error("Outbox unknown-outcome update failed (%s)", type(outbox_exc).__name__)
             self._mark_approval_consumed(approval.approval_id)
             return self._create_block_decision_from_approval(
                 approval.approval_id,
@@ -802,8 +891,22 @@ class AuthorizationLayer:
                 f"Tool execution failed ({type(e).__name__})",
             )
 
-        # Mark approval as CONSUMED (single-use)
-        self._mark_approval_consumed(approval.approval_id)
+        try:
+            self._store.complete_outbox_dispatch(outbox_key, OutboxStatus.DISPATCHED)
+        except Exception as outbox_exc:
+            logger.error(
+                "Outbox completion update failed after tool execution (%s)",
+                type(outbox_exc).__name__,
+            )
+
+        # Mark approval as CONSUMED (single-use); isolate from post-execution return (H-08)
+        try:
+            self._mark_approval_consumed(approval.approval_id)
+        except Exception as consume_exc:
+            logger.error(
+                "Approval consumption update failed after tool execution (%s)",
+                type(consume_exc).__name__,
+            )
 
         # Sanitized explanation (C-06: NEVER embed raw tool results/arguments)
         sanitized_explanation = (
@@ -848,20 +951,12 @@ class AuthorizationLayer:
         return decision
 
     def _mark_approval_consumed(self, approval_id: str) -> None:
-        """Mark approval as CONSUMED (terminal)."""
-        with self._lock:
-            approval = self._approvals.get(approval_id)
-            if approval and approval.status == ApprovalStatus.APPROVED:
-                self._approvals[approval_id] = ApprovalRequest(
-                    approval_id=approval.approval_id,
-                    decision_id=approval.decision_id,
-                    proposal_id=approval.proposal_id,
-                    proposal_digest=approval.proposal_digest,
-                    status=ApprovalStatus.CONSUMED,
-                    reviewer=approval.reviewer,
-                    reviewed_at=approval.reviewed_at,
-                    note=approval.note,
-                )
+        """Mark approval as CONSUMED (monotonic atomic transition)."""
+        self._store.transition_approval_status(
+            approval_id,
+            expected_status=ApprovalStatus.APPROVED,
+            new_status=ApprovalStatus.CONSUMED,
+        )
 
     def _create_block_decision_from_approval(
         self,
@@ -871,8 +966,8 @@ class AuthorizationLayer:
     ) -> AuthorizationDecision:
         """Create BLOCK decision from approval context for audit."""
         with self._lock:
-            approval = self._approvals.get(approval_id)
-            proposal_snapshot = self._approval_proposals.get(approval_id)
+            approval = self._store.get_approval(approval_id)
+            proposal_snapshot = self._store.get_approval_proposal(approval_id)
 
         agent_id = "unknown"
         tool_name = "unknown"
@@ -958,7 +1053,7 @@ class AuthorizationLayer:
             )
 
         with self._lock:
-            if decision.decision_id in self._executed_allow_decisions:
+            if self._store.is_allow_executed(decision.decision_id):
                 return decision.model_copy(
                     update={
                         "decision": DecisionType.BLOCK,
@@ -971,7 +1066,7 @@ class AuthorizationLayer:
                         "explanation": "BLOCKED: ALLOW decision replay rejected",
                     }
                 )
-            stored = self._allowed_proposals.pop(decision.decision_id, None)
+            stored = self._store.pop_allowed_proposal(decision.decision_id)
         target_proposal = stored or (copy.deepcopy(proposal) if proposal is not None else None)
         if target_proposal is None:
             return decision.model_copy(
@@ -1013,7 +1108,7 @@ class AuthorizationLayer:
                 proposed_at=target_proposal.proposed_at,
             )
             current_digest = canonical_proposal.compute_digest()
-            if current_digest != decision.proposal_digest:
+            if not hmac.compare_digest(current_digest, decision.proposal_digest):
                 return self._create_block_decision(
                     canonical_proposal,
                     "revalidation_digest_mismatch",
@@ -1077,23 +1172,80 @@ class AuthorizationLayer:
                         ["invalid_tool_arguments"],
                     )
 
-            with self._lock:
-                if decision.decision_id in self._executed_allow_decisions:
-                    return self._create_block_decision(
-                        canonical_proposal,
-                        "allow_replay_blocked",
-                        "ALLOW decision already consumed",
-                        RiskLevel.CRITICAL,
-                        ["allow_replay"],
-                    )
-                self._executed_allow_decisions.add(decision.decision_id)
+            if not self._store.claim_allow_execution(decision.decision_id):
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "allow_replay_blocked",
+                    "ALLOW decision already consumed",
+                    RiskLevel.CRITICAL,
+                    ["allow_replay"],
+                )
+
+            outbox_key = f"allow:{decision.decision_id}:{current_digest}"
+            claimed, _existing = self._store.claim_outbox_dispatch(
+                idempotency_key=outbox_key,
+                proposal_digest=current_digest,
+                tool_name=canonical_proposal.tool_name,
+                decision_id=decision.decision_id,
+            )
+            if not claimed:
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "outbox_duplicate_dispatch_blocked",
+                    "Duplicate dispatch blocked by outbox idempotency ledger",
+                    RiskLevel.CRITICAL,
+                    ["outbox_duplicate"],
+                )
 
             token = _create_capability_token(current_digest, canonical_proposal.tool_name)
-            result = tool_func(
-                capability_token=token,
-                proposal_digest=current_digest,
-                **canonical_proposal.arguments,
-            )
+            try:
+                result = tool_func(
+                    capability_token=token,
+                    proposal_digest=current_digest,
+                    **canonical_proposal.arguments,
+                )
+            except PermissionError:
+                try:
+                    self._store.complete_outbox_dispatch(
+                        outbox_key,
+                        OutboxStatus.FAILED_TERMINAL,
+                        error_summary="PermissionError",
+                    )
+                except Exception as outbox_exc:
+                    logger.error("Outbox failure update failed (%s)", type(outbox_exc).__name__)
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "execution_permission_error",
+                    "Capability token verification failed",
+                    RiskLevel.CRITICAL,
+                    ["permission_error"],
+                )
+            except Exception as e:
+                try:
+                    self._store.complete_outbox_dispatch(
+                        outbox_key,
+                        OutboxStatus.DELIVERY_UNKNOWN,
+                        error_summary=type(e).__name__,
+                    )
+                except Exception as outbox_exc:
+                    logger.error(
+                        "Outbox unknown-outcome update failed (%s)", type(outbox_exc).__name__
+                    )
+                return self._create_block_decision(
+                    canonical_proposal,
+                    "execution_failed",
+                    f"Tool execution failed ({type(e).__name__})",
+                    RiskLevel.CRITICAL,
+                    ["execution_exception"],
+                )
+
+            try:
+                self._store.complete_outbox_dispatch(outbox_key, OutboxStatus.DISPATCHED)
+            except Exception as outbox_exc:
+                logger.error(
+                    "Outbox completion update failed after ALLOW execution (%s)",
+                    type(outbox_exc).__name__,
+                )
 
             sanitized_explanation = (
                 f"Tool '{canonical_proposal.tool_name}' executed successfully "
@@ -1142,4 +1294,4 @@ class AuthorizationLayer:
 
 
 # Global authorization layer instance
-authorization_layer = AuthorizationLayer()
+authorization_layer = AuthorizationLayer(state_store=default_state_store)
