@@ -436,6 +436,47 @@ class OrchestratorTurnResult(BaseModel):
     is_mock: bool
 
 
+class UploadedFileRecord(BaseModel):
+    """Internal metadata record for a user-uploaded document (Issue #16)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    file_id: str
+    owner_user_id: str
+    owner_session_id: Optional[str] = None
+    display_name: str
+    extension: Literal[".pdf", ".txt", ".md", ".csv", ".json"]
+    content_type: str
+    size_bytes: int
+    content_sha256: str
+    storage_backend: Literal["local", "gcs"]
+    object_key: str
+    provenance_source_id: str
+    extracted_char_count: int
+    page_count: Optional[int] = None
+    truncated: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class UploadedFilePublic(BaseModel):
+    """Public metadata view for an uploaded file (omits object_key and server paths)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    file_id: str
+    display_name: str
+    extension: Literal[".pdf", ".txt", ".md", ".csv", ".json"]
+    content_type: str
+    size_bytes: int
+    content_sha256: str
+    storage_backend: Literal["local", "gcs"]
+    provenance_source_id: str
+    extracted_char_count: int
+    page_count: Optional[int] = None
+    truncated: bool = False
+    created_at: datetime
+
+
 def compute_args_digest(arguments: Dict[str, Any]) -> str:
     """Compute SHA-256 digest of arguments."""
     canonical_json = json.dumps(arguments, sort_keys=True, separators=(",", ":"))

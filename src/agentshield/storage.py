@@ -52,6 +52,7 @@ from .models import (
     SessionRecord,
     SourceRecord,
     ToolEventRecord,
+    UploadedFileRecord,
     UserRecord,
 )
 
@@ -712,6 +713,24 @@ class StateStore(ABC):
     @abstractmethod
     def clear_chat_state(self) -> None: ...
 
+    # --- Uploaded files (Issue #16) ---
+    @abstractmethod
+    def create_uploaded_file(self, record: UploadedFileRecord) -> None: ...
+
+    @abstractmethod
+    def get_uploaded_file(self, file_id: str) -> Optional[UploadedFileRecord]: ...
+
+    @abstractmethod
+    def list_uploaded_files(
+        self, owner_user_id: str, limit: int = 100
+    ) -> List[UploadedFileRecord]: ...
+
+    @abstractmethod
+    def delete_uploaded_file(self, file_id: str) -> bool: ...
+
+    @abstractmethod
+    def clear_uploaded_files(self) -> None: ...
+
     # --- Lifecycle ---
     @abstractmethod
     def close(self) -> None: ...
@@ -864,6 +883,14 @@ _SQLITE_SCHEMA_STATEMENTS = (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
         event_id TEXT UNIQUE NOT NULL,
         session_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        record_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS uploaded_files (
+        file_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
         created_at TEXT NOT NULL,
         record_json TEXT NOT NULL
     )
@@ -2099,6 +2126,108 @@ class SQLiteStateStore(StateStore):
             conn.execute("DELETE FROM chat_messages")
             conn.execute("DELETE FROM chat_sessions")
 
+    # --- Uploaded files (Issue #16) ---
+    def create_uploaded_file(self, record: UploadedFileRecord) -> None:
+        now = _utc_now().isoformat()
+        with self._write_tx() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO uploaded_files (
+                        file_id, owner_user_id, created_at, record_json
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        record.file_id,
+                        record.owner_user_id,
+                        record.created_at.isoformat(),
+                        record.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Uploaded file already exists: {record.file_id}"
+                ) from exc
+
+            owner_row = conn.execute(
+                """
+                SELECT owner_user_id FROM resource_owners
+                WHERE resource_type = ? AND resource_id = ?
+                """,
+                ("uploaded_file", record.file_id),
+            ).fetchone()
+            if owner_row is not None:
+                if owner_row["owner_user_id"] != record.owner_user_id:
+                    raise ValueError(
+                        f"Resource (uploaded_file, {record.file_id}) is already owned by a different user."
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO resource_owners (
+                        resource_type, resource_id, owner_user_id, owner_session_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "uploaded_file",
+                        record.file_id,
+                        record.owner_user_id,
+                        record.owner_session_id,
+                        now,
+                    ),
+                )
+
+    def get_uploaded_file(self, file_id: str) -> Optional[UploadedFileRecord]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT record_json FROM uploaded_files WHERE file_id = ?",
+                (file_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return UploadedFileRecord.model_validate_json(row["record_json"])
+
+    def list_uploaded_files(
+        self, owner_user_id: str, limit: int = 100
+    ) -> List[UploadedFileRecord]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            conn = self._ensure_connection()
+            rows = conn.execute(
+                "SELECT record_json FROM uploaded_files WHERE owner_user_id = ?",
+                (owner_user_id,),
+            ).fetchall()
+        records = [UploadedFileRecord.model_validate_json(r["record_json"]) for r in rows]
+        records.sort(key=lambda r: _to_utc_sort_key(r.created_at), reverse=True)
+        return records[: int(limit)]
+
+    def delete_uploaded_file(self, file_id: str) -> bool:
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM uploaded_files WHERE file_id = ?",
+                (file_id,),
+            )
+            conn.execute(
+                """
+                DELETE FROM resource_owners
+                WHERE resource_type = ? AND resource_id = ?
+                """,
+                ("uploaded_file", file_id),
+            )
+            return cur.rowcount > 0
+
+    def clear_uploaded_files(self) -> None:
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM uploaded_files")
+            conn.execute(
+                "DELETE FROM resource_owners WHERE resource_type = ?",
+                ("uploaded_file",),
+            )
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
@@ -3164,6 +3293,95 @@ class FirestoreStateStore(StateStore):
         self._clear_collection("chat_tool_events")
         self._clear_collection("chat_messages")
         self._clear_collection("chat_sessions")
+
+    # --- Uploaded files (Issue #16) ---
+    def create_uploaded_file(self, record: UploadedFileRecord) -> None:
+        file_ref = self._doc("uploaded_files", record.file_id)
+        owner_key = self._hash_doc_key(f"uploaded_file\x00{record.file_id}")
+        owner_ref = self._doc("resource_owners", owner_key)
+        now_iso = _utc_now().isoformat()
+        file_payload = {
+            "file_id": record.file_id,
+            "owner_user_id": record.owner_user_id,
+            "created_at": record.created_at.isoformat(),
+            "record_json": record.model_dump_json(),
+        }
+
+        def _create(transaction: Any) -> None:
+            existing_file = _txn_get_snapshot(transaction, file_ref)
+            existing_owner = _txn_get_snapshot(transaction, owner_ref)
+            if existing_file is not None and existing_file.exists:
+                raise ValueError(
+                    f"Uploaded file already exists: {record.file_id}"
+                )
+            if existing_owner is not None and existing_owner.exists:
+                owner_data = existing_owner.to_dict() or {}
+                if owner_data.get("owner_user_id") != record.owner_user_id:
+                    raise ValueError(
+                        f"Resource (uploaded_file, {record.file_id}) is already owned by a different user."
+                    )
+            transaction.set(file_ref, file_payload)
+            if existing_owner is None or not existing_owner.exists:
+                transaction.set(
+                    owner_ref,
+                    {
+                        "resource_type": "uploaded_file",
+                        "resource_id": record.file_id,
+                        "owner_user_id": record.owner_user_id,
+                        "owner_session_id": record.owner_session_id,
+                        "created_at": now_iso,
+                    },
+                )
+
+        self._run_transaction(_create)
+
+    def get_uploaded_file(self, file_id: str) -> Optional[UploadedFileRecord]:
+        snap = self._doc("uploaded_files", file_id).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        return UploadedFileRecord.model_validate_json(data["record_json"])
+
+    def list_uploaded_files(
+        self, owner_user_id: str, limit: int = 100
+    ) -> List[UploadedFileRecord]:
+        if limit <= 0:
+            return []
+        records: List[UploadedFileRecord] = []
+        for snap in self._col("uploaded_files").stream():
+            data = snap.to_dict() or {}
+            if data.get("owner_user_id") != owner_user_id:
+                continue
+            record = UploadedFileRecord.model_validate_json(data["record_json"])
+            if record.owner_user_id == owner_user_id:
+                records.append(record)
+        records.sort(key=lambda r: _to_utc_sort_key(r.created_at), reverse=True)
+        return records[: int(limit)]
+
+    def delete_uploaded_file(self, file_id: str) -> bool:
+        file_ref = self._doc("uploaded_files", file_id)
+        owner_key = self._hash_doc_key(f"uploaded_file\x00{file_id}")
+        owner_ref = self._doc("resource_owners", owner_key)
+
+        def _delete(transaction: Any) -> bool:
+            file_snap = _txn_get_snapshot(transaction, file_ref)
+            owner_snap = _txn_get_snapshot(transaction, owner_ref)
+            existed = file_snap is not None and file_snap.exists
+            if existed:
+                transaction.delete(file_ref)
+            if owner_snap is not None and owner_snap.exists:
+                transaction.delete(owner_ref)
+            return existed
+
+        return self._run_transaction(_delete)
+
+    def clear_uploaded_files(self) -> None:
+        self._clear_collection("uploaded_files")
+        owners_col = self._col("resource_owners")
+        for snap in list(owners_col.stream()):
+            data = snap.to_dict() or {}
+            if data.get("resource_type") == "uploaded_file":
+                owners_col.document(snap.id).delete()
 
     def close(self) -> None:
         return None

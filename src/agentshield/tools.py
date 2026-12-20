@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import copy
+import hmac
+import json
 import secrets
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from . import config as config_module
+from . import file_store as file_store_module
+from . import storage as storage_module
+from .file_store import validate_and_extract_upload
 from .models import TrustLevel
 
 
@@ -201,6 +207,96 @@ def read_document(
     return content
 
 
+def list_uploaded_files(
+    capability_token: str,
+    proposal_digest: str,
+    owner_user_id: Optional[str] = None,
+) -> str:
+    """List metadata for uploaded files owned by the authenticated user.
+
+    Never returns object_key, owner IDs, or server filesystem paths.
+    """
+    _require_capability(capability_token, proposal_digest, "list_uploaded_files")
+    if not owner_user_id:
+        raise PermissionError("Owner identity required for list_uploaded_files")
+
+    records = storage_module.default_state_store.list_uploaded_files(
+        owner_user_id=owner_user_id,
+        limit=100,
+    )
+    items = [
+        {
+            "file_id": rec.file_id,
+            "display_name": rec.display_name,
+            "extension": rec.extension,
+            "size_bytes": rec.size_bytes,
+            "page_count": rec.page_count,
+            "truncated": rec.truncated,
+        }
+        for rec in records
+    ]
+    _tool_registry.log_execution(
+        "list_uploaded_files",
+        {"count": len(items)},
+        capability_token,
+        executed=True,
+        result=f"listed:{len(items)} files",
+    )
+    return json.dumps(items, separators=(",", ":"))
+
+
+def read_uploaded_file(
+    capability_token: str,
+    proposal_digest: str,
+    file_id: str,
+    owner_user_id: Optional[str] = None,
+) -> str:
+    """Read and extract bounded text from an owner-verified uploaded file.
+
+    Returns safe JSON containing file_id, display_name, truncated, and content.
+    Never returns object_key or server filesystem paths, and never logs raw
+    file contents.
+    """
+    _require_capability(capability_token, proposal_digest, "read_uploaded_file")
+    if not owner_user_id:
+        raise PermissionError("Owner identity required for read_uploaded_file")
+    if not isinstance(file_id, str) or not file_id:
+        raise PermissionError("Uploaded file access denied")
+
+    record = storage_module.default_state_store.get_uploaded_file(file_id)
+    if record is None or not hmac.compare_digest(record.owner_user_id, owner_user_id):
+        raise PermissionError("Uploaded file access denied")
+
+    cfg = config_module.config
+    raw_bytes = file_store_module.get_file_store().get_bytes(record.object_key)
+    extracted = validate_and_extract_upload(
+        filename=record.display_name,
+        raw_bytes=raw_bytes,
+        content_type=record.content_type,
+        max_bytes=cfg.max_upload_bytes,
+        pdf_max_pages=cfg.pdf_max_pages,
+        pdf_max_chars=cfg.pdf_max_chars,
+    )
+    if not hmac.compare_digest(extracted.content_sha256, record.content_sha256):
+        raise PermissionError("Uploaded file integrity check failed")
+    _tool_registry.log_execution(
+        "read_uploaded_file",
+        {"file_id": record.file_id},
+        capability_token,
+        executed=True,
+        result=f"read:{len(extracted.extracted_text)} chars",
+    )
+    return json.dumps(
+        {
+            "file_id": record.file_id,
+            "display_name": record.display_name,
+            "truncated": extracted.truncated,
+            "content": extracted.extracted_text,
+        },
+        separators=(",", ":"),
+    )
+
+
 def send_email(
     capability_token: str,
     proposal_digest: str,
@@ -373,6 +469,8 @@ def _clear_registry() -> None:
 __all__ = [
     # Mock tools
     "read_document",
+    "list_uploaded_files",
+    "read_uploaded_file",
     "send_email",
     "http_post",
     "export_data",

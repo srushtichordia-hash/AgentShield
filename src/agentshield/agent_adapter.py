@@ -19,6 +19,8 @@ from .provenance import provenance_tracker
 
 _OPERATION_MAP: Dict[str, str] = {
     "read_document": "read",
+    "list_uploaded_files": "list",
+    "read_uploaded_file": "read",
     "send_email": "send",
     "http_post": "post",
     "export_data": "export",
@@ -1045,6 +1047,8 @@ class AgentAdapter:
                 return "unknown"
             prefix = doc_id.split(":", 1)[0].strip()
             return prefix or "unknown"
+        elif tool_name in ("list_uploaded_files", "read_uploaded_file"):
+            return "user_uploads"
         elif tool_name == "send_email":
             to = args.get("to")
             if not isinstance(to, str):
@@ -1086,6 +1090,25 @@ DEFAULT_TOOLS_SCHEMA = [
                 "document_id": {"type": "string", "description": "Document identifier (e.g., internal:policy, docs:readme)"},
             },
             "required": ["document_id"],
+        },
+    },
+    {
+        "name": "list_uploaded_files",
+        "description": "List metadata for files uploaded by the current user",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "read_uploaded_file",
+        "description": "Read bounded extracted text from a file uploaded by the current user (treated as untrusted data)",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_id": {"type": "string", "description": "Server-assigned uploaded file UUID"},
+            },
+            "required": ["file_id"],
         },
     },
     {
