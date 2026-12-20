@@ -1,7 +1,7 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Deployed (Mock Mode) on Cloud Run — **814 passed, 3 skipped, 0 failed** offline; **`16/16` live HTTPS E2E passed** (including SSRF Check `#10`, revision-recycle durability & `0` log/audit leaks). Issues `#13`–`#20` are `CLOSED`; **`#21`** stays `OPEN` pending owner decision on closing (lab default SA + Mock Mode).
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Released & Deployed (Mock Mode) on Cloud Run — **814 passed, 3 skipped, 0 failed** offline; **`16/16` live HTTPS E2E passed** (including SSRF Check `#10`, revision-recycle durability & `0` log/audit leaks). **All issues `#13`–`#21` are `CLOSED`** (`0` open issues remaining; lab default SA + Mock Mode limitations documented).
 
 ## Branch Topology
 
@@ -50,7 +50,7 @@
 | **6** | `#19` | `P3` | Conversational AgentShield workspace UI (chat, upload, inline approvals) | `feature/issue-19-chat-workspace-ui` *(deleted post-merge)* | Swarm (`ui-impl`, `ui-tests`, `ui-reviewer`) | `#15`, `#16`, `#17` | `CLOSED` (PR `#27` @ `f4637df`, **632 passed, 3 skipped, 0 failed**) |
 | **7** | `#18` | `P2` | Safe email drafting (`draft_email`) & approval-gated idempotent sending | `feature/issue-18-safe-email-tool` *(deleted post-merge)* | Swarm (`email-impl`, `email-tests`, `email-reviewer`) | `#13`, `#14`, `#15` | `CLOSED` (PR `#28` @ `7643c17`, **729 passed, 3 skipped, 0 failed**) |
 | **8** | `#20` | `P3` | Independent OpenCode adversarial security review & regression suite | `test/issue-20-prod-security-audit` *(deleted post-merge)* | Swarm (`audit-reviewer`, `audit-tests`, `audit-fixer`) | `#13`–`#19` | `CLOSED` (PR `#29` @ `95179e1`, **766 passed, 3 skipped, 0 failed**) |
-| **9** | `#21` | `P3` | Google Cloud Run deployment (Secret Manager, Firestore, private GCS) | `feature/issue-21-cloud-run-prep` *(Step 3 prep merged via PR `#31` @ `f7b362a`, deleted)* | Swarm (`deploy-impl`, `deploy-tests`, `deploy-reviewer`) + Owner | `#20`, Cloud Shell preflight, approval | `OPEN — LIVE (Mock Mode) on Cloud Run; 16/16 live HTTPS E2E passed (revision-recycle durable, 0 leaks); pending owner close decision` |
+| **9** | `#21` | `P3` | Google Cloud Run deployment (Secret Manager, Firestore, private GCS) | `feature/issue-21-cloud-run-prep` *(Step 3 prep merged via PR `#31` @ `f7b362a`, deleted)* | Swarm (`deploy-impl`, `deploy-tests`, `deploy-reviewer`) + Owner | `#20`, Cloud Shell preflight, approval | `CLOSED — LIVE (Mock Mode) on Cloud Run; 16/16 live HTTPS E2E passed (revision-recycle durable, 0 leaks)` |
 
 ### Next Branch Plan — Issue `#13` (`feature/persistent-state-store`)
 - **Base:** `main` @ `1169d92` (clean working tree)
