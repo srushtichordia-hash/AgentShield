@@ -88,6 +88,16 @@ class ApprovalStatus(str, Enum):
     CONSUMED = "CONSUMED"
 
 
+class OutboxStatus(str, Enum):
+    """Status of an execution outbox / idempotency dispatch record."""
+
+    PENDING_DISPATCH = "PENDING_DISPATCH"
+    DISPATCHING = "DISPATCHING"
+    DISPATCHED = "DISPATCHED"
+    FAILED_TERMINAL = "FAILED_TERMINAL"
+    DELIVERY_UNKNOWN = "DELIVERY_UNKNOWN"
+
+
 class SourceRecord(BaseModel):
     """Record of a provenance source."""
 
@@ -223,6 +233,26 @@ class AuditRecord(BaseModel):
     args_digest: str
     redacted_args_summary: Dict[str, str]  # field_name -> "type:length"
     explanation: str
+
+
+class OutboxEntry(BaseModel):
+    """Execution outbox / idempotency ledger entry.
+
+    NOTE: Outbox entries track AgentShield's internal dispatch claim and outcome.
+    They MUST NEVER store raw tool arguments, PII, or secrets.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    idempotency_key: str
+    proposal_digest: str
+    tool_name: str
+    approval_id: Optional[str] = None
+    decision_id: Optional[str] = None
+    status: OutboxStatus
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    error_summary: Optional[str] = None
 
 
 class DemoScenarioInput(BaseModel):
