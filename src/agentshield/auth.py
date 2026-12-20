@@ -8,8 +8,11 @@ import logging
 import os
 import secrets
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
-from typing import Optional, Tuple
+import threading
+import time
+from typing import Deque, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 from fastapi import Depends, HTTPException, Request, Response
@@ -36,10 +39,80 @@ _SCRYPT_P = 1
 _SCRYPT_DKLEN = 32
 _SCRYPT_SALT_BYTES = 16
 _SCRYPT_MAXMEM = 64 * 1024 * 1024
+_SCRYPT_SEMAPHORE = threading.Semaphore(4)
+
+_LOGIN_FAILURE_MAX = 10
+_LOGIN_FAILURE_WINDOW_SECONDS = 60.0
+_LOGIN_MAX_TRACKED_KEYS = 4096
 
 _DEMO_USERNAME = "demo-user"
 _DEMO_AGENT_ID = "assistant-001"
 _DEMO_AGENT_ROLE = "assistant"
+
+
+class RateLimitError(PermissionError):
+    """Raised when a security rate limit is exceeded (maps to HTTP 429)."""
+
+
+class _LoginFailureLimiter:
+    """Thread-safe per-username sliding-window failed-login rate limiter."""
+
+    def __init__(
+        self,
+        max_failures: int = _LOGIN_FAILURE_MAX,
+        window_seconds: float = _LOGIN_FAILURE_WINDOW_SECONDS,
+        max_keys: int = _LOGIN_MAX_TRACKED_KEYS,
+    ) -> None:
+        self._max_failures = max_failures
+        self._window_seconds = window_seconds
+        self._max_keys = max_keys
+        self._lock = threading.Lock()
+        self._buckets: Dict[str, Deque[float]] = {}
+
+    def _prune_bucket_unlocked(self, key: str, cutoff: float) -> Deque[float]:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            return deque()
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if not bucket:
+            del self._buckets[key]
+        return bucket
+
+    def check(self, username: str) -> None:
+        if not username:
+            return
+        cutoff = time.monotonic() - self._window_seconds
+        with self._lock:
+            bucket = self._prune_bucket_unlocked(username, cutoff)
+            if len(bucket) >= self._max_failures:
+                raise RateLimitError("Too many failed login attempts")
+
+    def record_failure(self, username: str) -> None:
+        if not username:
+            return
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            if username not in self._buckets and len(self._buckets) >= self._max_keys:
+                stale = [k for k, dq in self._buckets.items() if not dq or dq[-1] <= cutoff]
+                for k in stale:
+                    del self._buckets[k]
+                if len(self._buckets) >= self._max_keys:
+                    oldest_key = min(self._buckets, key=lambda k: self._buckets[k][-1])
+                    del self._buckets[oldest_key]
+            bucket = self._prune_bucket_unlocked(username, cutoff)
+            bucket.append(now)
+            self._buckets[username] = bucket
+
+    def clear(self, username: str) -> None:
+        if not username:
+            return
+        with self._lock:
+            self._buckets.pop(username, None)
+
+
+_login_failure_limiter = _LoginFailureLimiter()
 
 
 def _utc_now() -> datetime:
@@ -57,15 +130,16 @@ def hash_password(password: str) -> str:
     if not isinstance(password, str) or not password:
         raise ValueError("Password must be a non-empty string.")
     salt = os.urandom(_SCRYPT_SALT_BYTES)
-    digest = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=_SCRYPT_N,
-        r=_SCRYPT_R,
-        p=_SCRYPT_P,
-        dklen=_SCRYPT_DKLEN,
-        maxmem=_SCRYPT_MAXMEM,
-    )
+    with _SCRYPT_SEMAPHORE:
+        digest = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=_SCRYPT_N,
+            r=_SCRYPT_R,
+            p=_SCRYPT_P,
+            dklen=_SCRYPT_DKLEN,
+            maxmem=_SCRYPT_MAXMEM,
+        )
     return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${digest.hex()}"
 
 
@@ -86,15 +160,16 @@ def verify_password(password: str, stored_hash: str) -> bool:
         expected = bytes.fromhex(parts[5])
         if not salt or not expected:
             return False
-        derived = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=salt,
-            n=n,
-            r=r,
-            p=p,
-            dklen=len(expected),
-            maxmem=_SCRYPT_MAXMEM,
-        )
+        with _SCRYPT_SEMAPHORE:
+            derived = hashlib.scrypt(
+                password.encode("utf-8"),
+                salt=salt,
+                n=n,
+                r=r,
+                p=p,
+                dklen=len(expected),
+                maxmem=_SCRYPT_MAXMEM,
+            )
     except (ValueError, TypeError, OverflowError):
         return False
     return hmac.compare_digest(derived, expected)
@@ -296,15 +371,19 @@ class AuthService:
         current_time = _to_utc(now) if now is not None else _utc_now()
         norm_username = username.strip().lower() if isinstance(username, str) else ""
         pw = password if isinstance(password, str) else ""
+        _login_failure_limiter.check(norm_username)
         user = self._store.get_user_by_username(norm_username) if norm_username else None
 
         if user is None:
             verify_password(pw, _DUMMY_PASSWORD_HASH)
+            _login_failure_limiter.record_failure(norm_username)
             raise ValueError("Invalid credentials")
 
         if not verify_password(pw, user.password_hash) or not user.is_active:
+            _login_failure_limiter.record_failure(norm_username)
             raise ValueError("Invalid credentials")
 
+        _login_failure_limiter.clear(norm_username)
         return self._issue_session_with_rotation(user, existing_raw_token, current_time)
 
     def login_dev_demo(
@@ -461,8 +540,15 @@ class AuthService:
         self,
         request: Request,
         auth: Optional[AuthContext] = None,
+        *,
+        require_origin: bool = False,
     ) -> None:
-        """Validate Origin (preferred) or Referer against same-origin + explicit allowlist."""
+        """Validate Origin (preferred) or Referer against same-origin + explicit allowlist.
+
+        Behind Cloud Run or TLS-terminating reverse proxies, set
+        ``AGENTSHIELD_ALLOWED_ORIGINS`` to the external ``https://`` origin so
+        comparison succeeds without blindly trusting ``X-Forwarded-*`` headers.
+        """
         req_origin = f"{request.url.scheme.lower()}://{request.url.netloc.lower()}"
         allowed = {req_origin, *config_module.config.auth_allowed_origins}
         agent_id = auth.agent_id if auth is not None else "anonymous"
@@ -531,6 +617,21 @@ class AuthService:
                     owner_session_id=owner_session_id,
                 )
                 raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+            return
+
+        if require_origin:
+            _log_security_event(
+                policy_rule="csrf_origin_missing",
+                explanation="BLOCKED: Missing Origin and Referer headers",
+                agent_id=agent_id,
+                tool_name="csrf_origin_check",
+                target_resource=request.url.path,
+                risk_level=RiskLevel.HIGH,
+                risk_factors=["csrf_origin_missing"],
+                owner_user_id=owner_user_id,
+                owner_session_id=owner_session_id,
+            )
+            raise HTTPException(status_code=403, detail="Origin header required")
 
     def validate_csrf(self, request: Request, auth: AuthContext) -> None:
         """Enforce Origin/Referer validation plus constant-time X-CSRF-Token check."""

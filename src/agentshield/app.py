@@ -43,6 +43,7 @@ from .models import (
 )
 import hashlib
 import uuid
+import weakref
 from . import config as config_module
 from . import email_tool as email_tool_module
 from . import file_store as file_store_module
@@ -59,6 +60,7 @@ from .file_store import (
     validate_and_extract_upload,
 )
 from .auth import (
+    RateLimitError,
     _log_security_event,
     auth_service,
     require_auth,
@@ -404,6 +406,71 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
 _UPLOAD_MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _UPLOAD_IO_TIMEOUT_SECONDS = 15.0
+_UPLOAD_EXTRACT_CONCURRENCY = 4
+_UPLOAD_EXTRACT_SEMAPHORES: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_upload_extract_semaphore() -> asyncio.Semaphore:
+    """Return a per-event-loop bounded semaphore guarding PDF/upload extraction."""
+    loop = asyncio.get_running_loop()
+    sem = _UPLOAD_EXTRACT_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_UPLOAD_EXTRACT_CONCURRENCY)
+        _UPLOAD_EXTRACT_SEMAPHORES[loop] = sem
+    return sem
+
+
+_CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
+
+
+class _SecurityHeadersMiddleware:
+    """Pure ASGI middleware applying hardened HTTP security headers to every response."""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self._app = asgi_app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        is_api = path == "/api" or path.startswith("/api/")
+
+        async def send_with_headers(message: Dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or ())
+                existing = {k.lower() for k, _v in raw_headers}
+                defaults = [
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (b"content-security-policy", _CONTENT_SECURITY_POLICY.encode("ascii")),
+                ]
+                if config_module.config.cookie_secure:
+                    defaults.append(
+                        (b"strict-transport-security", b"max-age=31536000; includeSubDomains")
+                    )
+                if is_api:
+                    defaults.append((b"cache-control", b"no-store"))
+                for key, val in defaults:
+                    if key not in existing:
+                        raw_headers.append((key, val))
+                message = dict(message)
+                message["headers"] = raw_headers
+            await send(message)
+
+        await self._app(scope, receive, send_with_headers)
 
 
 class _UploadBodyTooLargeError(Exception):
@@ -500,6 +567,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(_UploadBodyLimitMiddleware)
+app.add_middleware(_SecurityHeadersMiddleware)
 
 if STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -534,19 +602,36 @@ async def health() -> HealthResponse:
 
 
 @app.post("/api/auth/login", response_model=AuthContextResponse)
-async def login(
+def login(
     input_data: LoginInput,
     request: Request,
     response: Response,
 ) -> AuthContextResponse:
     """Authenticate with username/password and issue a hardened HttpOnly session cookie."""
-    auth_service.validate_origin_header(request)
+    auth_service.validate_origin_header(
+        request,
+        require_origin=config_module.config.auth_require_origin_on_login,
+    )
     existing_raw_token = request.cookies.get(config_module.config.session_cookie_name)
     try:
         session, raw_token = auth_service.login_with_password(
             input_data.username,
             input_data.password,
             existing_raw_token=existing_raw_token,
+        )
+    except RateLimitError:
+        _log_security_event(
+            policy_rule="auth_login_rate_limited",
+            explanation="BLOCKED: Login rate limit exceeded",
+            agent_id="anonymous",
+            tool_name="auth_login",
+            target_resource="session",
+            risk_level=RiskLevel.HIGH,
+            risk_factors=["login_rate_limited"],
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Please try again later.",
         )
     except ValueError:
         _log_security_event(
@@ -565,12 +650,15 @@ async def login(
 
 
 @app.post("/api/auth/dev-login", response_model=AuthContextResponse)
-async def dev_login(
+def dev_login(
     request: Request,
     response: Response,
 ) -> AuthContextResponse:
     """Opt-in non-admin demo login (disabled unless AGENTSHIELD_DEV_DEMO_LOGIN=true)."""
-    auth_service.validate_origin_header(request)
+    auth_service.validate_origin_header(
+        request,
+        require_origin=config_module.config.auth_require_origin_on_login,
+    )
     existing_raw_token = request.cookies.get(config_module.config.session_cookie_name)
     try:
         session, raw_token = auth_service.login_dev_demo(
@@ -1040,7 +1128,7 @@ async def get_approval(
 
 
 @app.post("/api/approvals/{approval_id}", response_model=ApprovalDecisionResponse)
-async def decide_approval(
+def decide_approval(
     approval_id: str,
     input_data: ApprovalDecisionInput,
     auth: AuthContext = Depends(require_auth_and_csrf),
@@ -1147,18 +1235,19 @@ async def upload_file(
     del buf
 
     try:
-        extracted = await asyncio.wait_for(
-            asyncio.to_thread(
-                validate_and_extract_upload,
-                file.filename,
-                raw_bytes,
-                file.content_type,
-                max_bytes=cfg.max_upload_bytes,
-                pdf_max_pages=cfg.pdf_max_pages,
-                pdf_max_chars=cfg.pdf_max_chars,
-            ),
-            timeout=_UPLOAD_IO_TIMEOUT_SECONDS,
-        )
+        async with _get_upload_extract_semaphore():
+            extracted = await asyncio.wait_for(
+                asyncio.to_thread(
+                    validate_and_extract_upload,
+                    file.filename,
+                    raw_bytes,
+                    file.content_type,
+                    max_bytes=cfg.max_upload_bytes,
+                    pdf_max_pages=cfg.pdf_max_pages,
+                    pdf_max_chars=cfg.pdf_max_chars,
+                ),
+                timeout=_UPLOAD_IO_TIMEOUT_SECONDS,
+            )
     except asyncio.TimeoutError:
         raise HTTPException(status_code=400, detail="Uploaded file validation timed out.")
     except UploadTooLargeError:
@@ -1449,7 +1538,7 @@ async def delete_draft(
 
 
 @app.post("/api/drafts/{draft_id}/request-send", response_model=DraftSendRequestResponse)
-async def request_draft_send(
+def request_draft_send(
     draft_id: str,
     input_data: Optional[DraftSendRequestInput] = Body(default=None),
     auth: AuthContext = Depends(require_auth_and_csrf),
@@ -1512,6 +1601,7 @@ async def request_draft_send(
         if not server_role or server_role != auth.agent_role:
             raise PermissionError("Agent role mismatch")
 
+        sorted_origin_ids = sorted(record.provenance_ids)
         canonical_review_bytes = json.dumps(
             {
                 "draft_id": draft_id,
@@ -1519,7 +1609,7 @@ async def request_draft_send(
                 "subject": valid_subject,
                 "body": valid_body,
                 "origin_effective_trust": record.effective_trust.value,
-                "origin_provenance_ids": sorted(record.provenance_ids),
+                "origin_provenance_ids": sorted_origin_ids,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -1529,14 +1619,14 @@ async def request_draft_send(
             origin=f"user:draft_review:{draft_id}",
             content=canonical_review_bytes,
             trust_level=TrustLevel.TRUSTED_USER,
-            contributing_sources=list(record.provenance_ids),
+            contributing_sources=sorted_origin_ids,
             owner_user_id=auth.user_id,
             owner_session_id=auth.session_id,
         )
 
         origin_note = (
             f"origin_effective_trust={record.effective_trust.value} "
-            f"origin_provenance_count={len(record.provenance_ids)}"
+            f"origin_provenance_count={len(sorted_origin_ids)}"
         )
         if record.effective_trust == TrustLevel.UNTRUSTED_EXTERNAL:
             origin_note = f"{origin_note} untrusted_origin_acknowledged=true"
@@ -1727,7 +1817,7 @@ async def get_chat_session_detail(
     "/api/chat/sessions/{session_id}/messages",
     response_model=OrchestratorTurnResult,
 )
-async def send_chat_message(
+def send_chat_message(
     session_id: str,
     input_data: ChatMessageInput,
     auth: AuthContext = Depends(require_auth_and_csrf),
@@ -1759,7 +1849,7 @@ async def send_chat_message(
     "/api/chat/sessions/{session_id}/approvals/{approval_id}",
     response_model=OrchestratorTurnResult,
 )
-async def resolve_chat_approval(
+def resolve_chat_approval(
     session_id: str,
     approval_id: str,
     input_data: ApprovalDecisionInput,

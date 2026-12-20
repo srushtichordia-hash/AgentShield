@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import hmac
+import json
 import logging
 import threading
 from datetime import datetime, timezone
@@ -689,7 +691,33 @@ class AuthorizationLayer:
             effective_trust=TrustLevel.UNTRUSTED_EXTERNAL,
             proposed_at=proposal.proposed_at,
         )
-        proposal_digest = canonical_proposal.compute_digest()
+        args_serializable = True
+        try:
+            proposal_digest = canonical_proposal.compute_digest()
+        except (TypeError, ValueError):
+            args_serializable = False
+            arg_keys = (
+                sorted(str(k) for k in proposal.arguments.keys())
+                if isinstance(proposal.arguments, dict)
+                else []
+            )
+            repr_meta = json.dumps(
+                {
+                    "proposal_id": proposal.proposal_id,
+                    "call_id": proposal.call_id,
+                    "agent_id": proposal.agent_id,
+                    "agent_role": proposal.agent_role,
+                    "tool_name": proposal.tool_name,
+                    "operation": proposal.operation,
+                    "target_resource": proposal.target_resource,
+                    "provenance_ids": sorted(proposal.provenance_ids),
+                    "arg_keys": arg_keys,
+                    "unserializable_arguments": True,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            proposal_digest = hashlib.sha256(repr_meta.encode("utf-8")).hexdigest()
         canonical_proposal = canonical_proposal.model_copy(
             update={"proposal_digest": proposal_digest}
         )
@@ -714,6 +742,7 @@ class AuthorizationLayer:
         )
 
         # Audit the block (strictly redacted by AuditLogger; zero raw arguments persisted)
+        audit_arguments = proposal.arguments if args_serializable else {}
         audit_logger.log_decision(
             decision_id=decision.decision_id,
             proposal_digest=proposal_digest,
@@ -727,7 +756,7 @@ class AuthorizationLayer:
             risk_factors=risk_factors,
             decision=DecisionType.BLOCK,
             executed=False,
-            arguments=proposal.arguments,
+            arguments=audit_arguments,
             explanation=decision.explanation,
             owner_user_id=owner_user_id,
             owner_session_id=owner_session_id,
@@ -1166,6 +1195,11 @@ class AuthorizationLayer:
                     and linked_draft.status == EmailDraftStatus.PENDING_APPROVAL
                     and resolved_owner_user_id is not None
                     and hmac.compare_digest(linked_draft.owner_user_id, resolved_owner_user_id)
+                    and linked_draft.proposal_digest is not None
+                    and hmac.compare_digest(linked_draft.proposal_digest, approval.proposal_digest)
+                    and linked_draft.to == proposal.arguments.get("to")
+                    and linked_draft.subject == proposal.arguments.get("subject")
+                    and linked_draft.body == proposal.arguments.get("body")
                 )
                 expected_target = self._resolve_email_target_resource(
                     proposal.tool_name,

@@ -11,6 +11,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from . import config as config_module
 from . import email_tool
@@ -463,6 +464,32 @@ def send_email(
     return result
 
 
+def _redact_url_for_log(url: str) -> str:
+    """Return scheme://host[:port] without path, query, fragment, or userinfo."""
+    if not isinstance(url, str) or not url.strip():
+        return "invalid"
+    redacted = web_tool.redact_url_origin(url)
+    if redacted != "invalid":
+        return redacted
+    try:
+        parsed = urlparse(url.strip())
+    except ValueError:
+        return "invalid"
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return "invalid"
+    host = parsed.hostname.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return "invalid"
+    if port is None or (scheme == "https" and port == 443) or (scheme == "http" and port == 80):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
 def http_post(
     capability_token: str,
     proposal_digest: str,
@@ -472,6 +499,9 @@ def http_post(
 ) -> str:
     """
     Mock http_post tool.
+
+    Logs ONLY redacted metadata (origin, payload_keys, header_keys) — never
+    raw URL query strings, payload values, or header values.
 
     Args:
         capability_token: Capability token from AuthorizationLayer
@@ -488,10 +518,16 @@ def http_post(
     """
     _require_capability(capability_token, proposal_digest, "http_post")
 
-    result = f"POST -> 200 OK (payload_keys={len(payload) if isinstance(payload, dict) else 0}) [mock]"
+    payload_keys = sorted(str(k) for k in payload.keys()) if isinstance(payload, dict) else []
+    header_keys = sorted(str(k) for k in headers.keys()) if isinstance(headers, dict) else []
+    result = f"POST -> 200 OK (payload_keys={len(payload_keys)}) [mock]"
     _tool_registry.log_execution(
         "http_post",
-        {"url": url, "payload": payload, "headers": headers or {}},
+        {
+            "origin": _redact_url_for_log(url),
+            "payload_keys": payload_keys,
+            "header_keys": header_keys,
+        },
         capability_token,
         executed=True,
         result=result,
@@ -508,6 +544,8 @@ def export_data(
     """
     Mock export_data tool.
 
+    Logs ONLY redacted metadata (format, dataset_len) — never raw dataset name.
+
     Args:
         capability_token: Capability token from AuthorizationLayer
         proposal_digest: SHA-256 digest of the proposal
@@ -522,10 +560,11 @@ def export_data(
     """
     _require_capability(capability_token, proposal_digest, "export_data")
 
+    safe_format = str(format)[:32]
     result = f"Export completed (format_len={len(str(format))}) [mock]"
     _tool_registry.log_execution(
         "export_data",
-        {"dataset": dataset, "format": format},
+        {"format": safe_format, "dataset_len": len(str(dataset))},
         capability_token,
         executed=True,
         result=result,
@@ -540,6 +579,8 @@ def delete_file(
 ) -> str:
     """
     Mock delete_file tool.
+
+    Logs ONLY redacted metadata (path_len) — never raw file path.
 
     Args:
         capability_token: Capability token from AuthorizationLayer
@@ -557,7 +598,7 @@ def delete_file(
     result = f"Delete completed (path_len={len(str(path))}) [mock]"
     _tool_registry.log_execution(
         "delete_file",
-        {"path": path},
+        {"path_len": len(str(path))},
         capability_token,
         executed=True,
         result=result,

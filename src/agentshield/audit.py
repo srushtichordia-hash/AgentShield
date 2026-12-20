@@ -114,10 +114,22 @@ class AuditLogger:
         return record
 
     def _compute_args_digest(self, arguments: Dict[str, Any]) -> str:
-        """Compute SHA-256 digest of arguments."""
+        """Compute SHA-256 digest of arguments (falls back to type-only metadata if unserializable)."""
         import hashlib
-        canonical_json = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical_json.encode()).hexdigest()
+        try:
+            canonical_json = json.dumps(arguments, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError):
+            type_meta = (
+                {str(k): type(v).__name__ for k, v in sorted(arguments.items(), key=lambda kv: str(kv[0]))}
+                if isinstance(arguments, dict)
+                else {"_type": type(arguments).__name__}
+            )
+            canonical_json = json.dumps(
+                {"unserializable_arguments": True, "types": type_meta},
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        return hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
 
     def _create_redacted_summary(self, arguments: Dict[str, Any]) -> Dict[str, str]:
         """Create redacted summary: field names, types, lengths ONLY."""
