@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -240,11 +240,9 @@ def test_process_approval_deny_does_not_deadlock_and_executes_zero(registered_la
 def test_process_approval_replay_consumed_does_not_deadlock(registered_layer):
     proposal = _proposal()
     approval_id, _ = _create_pending(registered_layer, proposal)
-    consumed = registered_layer.get_approval(approval_id).model_copy(
-        update={"status": ApprovalStatus.CONSUMED}
-    )
-    with registered_layer._lock:
-        registered_layer._approvals[approval_id] = consumed
+    _mark_approved(registered_layer, approval_id)
+    registered_layer._mark_approval_consumed(approval_id)
+    assert registered_layer.get_approval(approval_id).status == ApprovalStatus.CONSUMED
 
     thread, box = _run_with_timeout(
         lambda: registered_layer.process_approval_decision(approval_id, "approve", reviewer="attacker")
@@ -253,6 +251,8 @@ def test_process_approval_replay_consumed_does_not_deadlock(registered_layer):
     assert not thread.is_alive(), "process_approval_decision deadlocked on replay"
     assert "error" not in box, box.get("error")
     assert box["result"].decision == DecisionType.BLOCK
+    assert box["result"].policy.matched_rule == "approval_replay_blocked"
+    assert box["result"].executed is False
     assert tools._get_executed_calls("read_document") == []
 
 
@@ -382,17 +382,23 @@ def test_audit_failure_after_tool_execution_does_not_report_unexecuted(registere
 def test_pre_execution_digest_mismatch_blocks_and_executes_zero(registered_layer):
     source = provenance_tracker.register_user_input("user:trusted", b"read internal policy")
     proposal = _proposal(provenance_ids=[source.source_id], effective_trust=TrustLevel.TRUSTED_SYSTEM)
-    approval = ApprovalRequest(
+    pending = ApprovalRequest(
         decision_id="decision-1",
         proposal_id=proposal.proposal_id,
         proposal_digest="0" * 64,
-        status=ApprovalStatus.APPROVED,
-        reviewer="r",
-        reviewed_at=datetime.utcnow(),
+        status=ApprovalStatus.PENDING,
     )
     with registered_layer._lock:
-        registered_layer._approvals[approval.approval_id] = approval
-        registered_layer._approval_proposals[approval.approval_id] = proposal
+        registered_layer._approvals[pending.approval_id] = pending
+        registered_layer._approval_proposals[pending.approval_id] = proposal
+        approval = pending.model_copy(
+            update={
+                "status": ApprovalStatus.APPROVED,
+                "reviewer": "r",
+                "reviewed_at": datetime.now(timezone.utc),
+            }
+        )
+        registered_layer._approvals[pending.approval_id] = approval
 
     decision = registered_layer._execute_approved_action(approval.approval_id, proposal, approval)
 

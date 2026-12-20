@@ -35,7 +35,8 @@ from collections.abc import Iterable, Iterator, MutableMapping
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from types import MappingProxyType
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, TypeVar
 
 from .config import Config, config
 from .models import (
@@ -50,6 +51,16 @@ from .models import (
 
 T = TypeVar("T")
 
+ALLOWED_APPROVAL_TRANSITIONS: Mapping[ApprovalStatus, frozenset[ApprovalStatus]] = (
+    MappingProxyType(
+        {
+            ApprovalStatus.PENDING: frozenset({ApprovalStatus.APPROVED, ApprovalStatus.DENIED}),
+            ApprovalStatus.APPROVED: frozenset({ApprovalStatus.CONSUMED}),
+            ApprovalStatus.DENIED: frozenset(),
+            ApprovalStatus.CONSUMED: frozenset(),
+        }
+    )
+)
 _REPLAY_LOCKED_STATUSES = frozenset({ApprovalStatus.DENIED, ApprovalStatus.CONSUMED})
 _VALID_OUTBOX_COMPLETION_STATUSES = frozenset(
     {
@@ -123,6 +134,97 @@ def _sanitize_error_summary(error_summary: Optional[str]) -> Optional[str]:
     return _DEFAULT_SAFE_ERROR_CODE
 
 
+def _validate_new_approval_with_snapshot(
+    approval: ApprovalRequest, proposal: ActionProposal
+) -> None:
+    """Validate that a newly inserted approval+snapshot starts PENDING with matching digest."""
+    if approval.status != ApprovalStatus.PENDING:
+        raise ValueError(
+            f"New approval must start in PENDING status, got {approval.status.value!r}."
+        )
+    if proposal.proposal_digest is not None and not hmac.compare_digest(
+        str(proposal.proposal_digest), approval.proposal_digest
+    ):
+        raise ValueError(
+            f"Proposal digest mismatch for approval {approval.approval_id!r}."
+        )
+
+
+def _validate_save_approval(
+    existing: Optional[ApprovalRequest], incoming: ApprovalRequest
+) -> None:
+    """Validate direct save_approval writes against FSM and field-mutability rules.
+
+    Per-transition field mutability matrix:
+    - ``None -> PENDING`` (insert): allowed; all fields may be set initially.
+    - ``None -> APPROVED | DENIED | CONSUMED`` (insert): REJECTED.
+    - ``DENIED -> *`` or ``CONSUMED -> *`` (terminal): REJECTED unconditionally.
+    - Any same-status write (``existing.status == incoming.status``): REJECTED.
+    - Identity fields (``decision_id``, ``proposal_id``, ``proposal_digest``):
+      strictly IMMUTABLE on every update (digest compared via ``hmac.compare_digest``).
+    - ``PENDING -> APPROVED`` or ``PENDING -> DENIED``: ``reviewer``, ``reviewed_at``,
+      and ``note`` may be set/updated; identity fields remain immutable; ``created_at``
+      is preserved by the store.
+    - ``APPROVED -> CONSUMED``: ``reviewer``, ``reviewed_at``, and ``note`` are
+      strictly IMMUTABLE (must equal existing values); identity fields remain
+      immutable; ``created_at`` is preserved by the store.
+    - Any transition not in ``ALLOWED_APPROVAL_TRANSITIONS``: REJECTED.
+    """
+    if existing is None:
+        if incoming.status != ApprovalStatus.PENDING:
+            raise ValueError(
+                f"New approvals must start in PENDING status, got {incoming.status.value!r}."
+            )
+        return
+    if existing.status in _REPLAY_LOCKED_STATUSES:
+        raise ValueError(
+            f"Approval '{existing.approval_id}' is in terminal state "
+            f"{existing.status.value} and is immutable."
+        )
+    if incoming.decision_id != existing.decision_id:
+        raise ValueError(
+            f"Cannot change decision_id for existing approval {incoming.approval_id!r}."
+        )
+    if incoming.proposal_id != existing.proposal_id:
+        raise ValueError(
+            f"Cannot change proposal_id for existing approval {incoming.approval_id!r}."
+        )
+    if not hmac.compare_digest(existing.proposal_digest, incoming.proposal_digest):
+        raise ValueError(
+            f"Cannot change proposal_digest for existing approval {incoming.approval_id!r}."
+        )
+    if incoming.status == existing.status:
+        raise ValueError(
+            f"Same-status overwrite is not allowed for approval {incoming.approval_id!r} "
+            f"(status remains {existing.status.value})."
+        )
+    allowed = ALLOWED_APPROVAL_TRANSITIONS.get(existing.status, frozenset())
+    if incoming.status not in allowed:
+        raise ValueError(
+            f"Invalid approval status transition for {incoming.approval_id!r}: "
+            f"{existing.status.value} -> {incoming.status.value}."
+        )
+    if (
+        existing.status == ApprovalStatus.APPROVED
+        and incoming.status == ApprovalStatus.CONSUMED
+    ):
+        if incoming.reviewer != existing.reviewer:
+            raise ValueError(
+                f"Cannot change reviewer for approval {incoming.approval_id!r} "
+                "during APPROVED -> CONSUMED transition."
+            )
+        if incoming.reviewed_at != existing.reviewed_at:
+            raise ValueError(
+                f"Cannot change reviewed_at for approval {incoming.approval_id!r} "
+                "during APPROVED -> CONSUMED transition."
+            )
+        if incoming.note != existing.note:
+            raise ValueError(
+                f"Cannot change note for approval {incoming.approval_id!r} "
+                "during APPROVED -> CONSUMED transition."
+            )
+
+
 def _evaluate_approval_transition(
     existing: Optional[ApprovalRequest],
     expected_status: ApprovalStatus,
@@ -132,19 +234,56 @@ def _evaluate_approval_transition(
     reviewed_at: Optional[datetime],
     note: Optional[str],
 ) -> Tuple[bool, Optional[ApprovalRequest], str]:
-    """Shared CAS decision logic returning strictly contracted reason codes."""
+    """Shared CAS decision logic returning strictly contracted reason codes.
+
+    Allowed transitions follow ``ALLOWED_APPROVAL_TRANSITIONS``:
+    - ``PENDING -> APPROVED`` | ``DENIED`` (review metadata may be supplied).
+    - ``APPROVED -> CONSUMED`` (review metadata ``reviewer``, ``reviewed_at``,
+      and ``note`` are strictly immutable; supplying any non-``None`` override
+      that differs from the stored value — or an incomparable ``reviewed_at`` —
+      returns ``"approval_metadata_immutable"`` without mutating the record,
+      and valid consumption updates only ``status``).
+    - ``DENIED`` and ``CONSUMED`` are terminal and return ``"approval_replay_blocked"``.
+    Contracted reason codes: ``"ok"``, ``"approval_not_found"``,
+    ``"approval_replay_blocked"``, ``"approval_invalid_state"``,
+    ``"approval_invalid_transition"``, ``"proposal_digest_mismatch"``, and
+    ``"approval_metadata_immutable"``.
+    Identity fields (``decision_id``, ``proposal_id``, ``proposal_digest``) and
+    store-managed ``created_at`` are always preserved.
+    """
     if existing is None:
         return False, None, "approval_not_found"
     if existing.status in _REPLAY_LOCKED_STATUSES:
         return False, existing, "approval_replay_blocked"
     if existing.status != expected_status:
         return False, existing, "approval_invalid_state"
+    target_status = ApprovalStatus(new_status)
+    if target_status not in ALLOWED_APPROVAL_TRANSITIONS.get(existing.status, frozenset()):
+        return False, existing, "approval_invalid_transition"
     if expected_digest is not None and not hmac.compare_digest(
         str(expected_digest), existing.proposal_digest
     ):
         return False, existing, "proposal_digest_mismatch"
 
-    updates: Dict[str, Any] = {"status": ApprovalStatus(new_status)}
+    if (
+        existing.status == ApprovalStatus.APPROVED
+        and target_status == ApprovalStatus.CONSUMED
+    ):
+        if reviewer is not None and reviewer != existing.reviewer:
+            return False, existing, "approval_metadata_immutable"
+        if note is not None and note != existing.note:
+            return False, existing, "approval_metadata_immutable"
+        if reviewed_at is not None:
+            try:
+                reviewed_at_changed = reviewed_at != existing.reviewed_at
+            except TypeError:
+                reviewed_at_changed = True
+            if reviewed_at_changed:
+                return False, existing, "approval_metadata_immutable"
+        updated = existing.model_copy(update={"status": target_status})
+        return True, updated, "ok"
+
+    updates: Dict[str, Any] = {"status": target_status}
     if reviewer is not None:
         updates["reviewer"] = reviewer
     if reviewed_at is not None:
@@ -316,7 +455,13 @@ class StateStore(ABC):
 
         Returns (ok, approval, reason) where reason is strictly one of:
         "ok", "approval_not_found", "approval_replay_blocked",
-        "approval_invalid_state", or "proposal_digest_mismatch".
+        "approval_invalid_state", "approval_invalid_transition",
+        "proposal_digest_mismatch", or "approval_metadata_immutable".
+
+        On ``APPROVED -> CONSUMED``, supplying any non-``None`` ``reviewer``,
+        ``reviewed_at``, or ``note`` that differs from the stored value (or an
+        incomparable ``reviewed_at``) is rejected with
+        ``"approval_metadata_immutable"`` without mutating the record.
         """
 
     # --- Canonical & ALLOW proposals / replay guards ---
@@ -707,7 +852,7 @@ class SQLiteStateStore(StateStore):
             conn.execute("DELETE FROM provenance_chains")
 
     # --- Approvals & canonical proposal snapshots ---
-    def _upsert_approval_row(
+    def _insert_approval_row(
         self, conn: sqlite3.Connection, approval: ApprovalRequest, now: str
     ) -> None:
         conn.execute(
@@ -717,16 +862,6 @@ class SQLiteStateStore(StateStore):
                 status, reviewer, reviewed_at, note, record_json, created_at, updated_at
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(approval_id) DO UPDATE SET
-                decision_id = excluded.decision_id,
-                proposal_id = excluded.proposal_id,
-                proposal_digest = excluded.proposal_digest,
-                status = excluded.status,
-                reviewer = excluded.reviewer,
-                reviewed_at = excluded.reviewed_at,
-                note = excluded.note,
-                record_json = excluded.record_json,
-                updated_at = excluded.updated_at
             """,
             (
                 approval.approval_id,
@@ -739,6 +874,53 @@ class SQLiteStateStore(StateStore):
                 approval.note,
                 approval.model_dump_json(),
                 now,
+                now,
+            ),
+        )
+
+    def _update_approval_row(
+        self, conn: sqlite3.Connection, approval: ApprovalRequest, now: str
+    ) -> None:
+        conn.execute(
+            """
+            UPDATE approvals
+            SET status = ?,
+                reviewer = ?,
+                reviewed_at = ?,
+                note = ?,
+                record_json = ?,
+                updated_at = ?
+            WHERE approval_id = ?
+            """,
+            (
+                approval.status.value,
+                approval.reviewer,
+                approval.reviewed_at.isoformat() if approval.reviewed_at else None,
+                approval.note,
+                approval.model_dump_json(),
+                now,
+                approval.approval_id,
+            ),
+        )
+
+    def _insert_approval_proposal_row(
+        self,
+        conn: sqlite3.Connection,
+        approval_id: str,
+        proposal: ActionProposal,
+        now: str,
+    ) -> None:
+        conn.execute(
+            """
+            INSERT INTO approval_proposals (
+                approval_id, proposal_digest, proposal_json, created_at
+            )
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                approval_id,
+                proposal.proposal_digest or "",
+                proposal.model_dump_json(),
                 now,
             ),
         )
@@ -771,15 +953,39 @@ class SQLiteStateStore(StateStore):
     def create_approval_with_snapshot(
         self, approval: ApprovalRequest, proposal: ActionProposal
     ) -> None:
+        _validate_new_approval_with_snapshot(approval, proposal)
         now = _utc_now().isoformat()
         with self._write_tx() as conn:
-            self._upsert_approval_row(conn, approval, now)
-            self._upsert_approval_proposal_row(conn, approval.approval_id, proposal, now)
+            existing_approval = conn.execute(
+                "SELECT 1 FROM approvals WHERE approval_id = ?",
+                (approval.approval_id,),
+            ).fetchone()
+            existing_proposal = conn.execute(
+                "SELECT 1 FROM approval_proposals WHERE approval_id = ?",
+                (approval.approval_id,),
+            ).fetchone()
+            if existing_approval is not None or existing_proposal is not None:
+                raise ValueError(f"Approval already exists: {approval.approval_id}")
+            self._insert_approval_row(conn, approval, now)
+            self._insert_approval_proposal_row(conn, approval.approval_id, proposal, now)
 
     def save_approval(self, approval: ApprovalRequest) -> None:
         now = _utc_now().isoformat()
         with self._write_tx() as conn:
-            self._upsert_approval_row(conn, approval, now)
+            row = conn.execute(
+                "SELECT record_json FROM approvals WHERE approval_id = ?",
+                (approval.approval_id,),
+            ).fetchone()
+            existing = (
+                ApprovalRequest.model_validate_json(row["record_json"])
+                if row is not None
+                else None
+            )
+            _validate_save_approval(existing, approval)
+            if existing is None:
+                self._insert_approval_row(conn, approval, now)
+            else:
+                self._update_approval_row(conn, approval, now)
 
     def get_approval(self, approval_id: str) -> Optional[ApprovalRequest]:
         with self._lock:
@@ -878,7 +1084,7 @@ class SQLiteStateStore(StateStore):
             )
             if not ok or updated is None:
                 return False, updated, reason
-            self._upsert_approval_row(conn, updated, now)
+            self._update_approval_row(conn, updated, now)
             return True, updated, "ok"
 
     # --- Canonical & ALLOW proposals / replay guards ---
@@ -979,21 +1185,29 @@ class SQLiteStateStore(StateStore):
     # --- Redacted append-only audit records ---
     def append_audit_record(self, record: AuditRecord) -> None:
         with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO audit_records (
-                    event_id, decision_id, proposal_digest, timestamp, record_json
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO audit_records (
+                        event_id, decision_id, proposal_digest, timestamp, record_json
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.event_id,
+                        record.decision_id,
+                        record.proposal_digest,
+                        record.timestamp.isoformat(),
+                        record.model_dump_json(),
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    record.event_id,
-                    record.decision_id,
-                    record.proposal_digest,
-                    record.timestamp.isoformat(),
-                    record.model_dump_json(),
-                ),
-            )
+            except sqlite3.IntegrityError as exc:
+                err_msg = str(exc).lower()
+                if "unique" in err_msg and "event_id" in err_msg:
+                    raise ValueError(
+                        f"Audit record already exists: {record.event_id}"
+                    ) from exc
+                raise
 
     def list_audit_records(self, limit: int = 100) -> List[AuditRecord]:
         if limit <= 0:
@@ -1357,6 +1571,7 @@ class FirestoreStateStore(StateStore):
     def create_approval_with_snapshot(
         self, approval: ApprovalRequest, proposal: ActionProposal
     ) -> None:
+        _validate_new_approval_with_snapshot(approval, proposal)
         now_iso = _utc_now().isoformat()
         approval_ref = self._doc("approvals", approval.approval_id)
         proposal_ref = self._doc("approval_proposals", approval.approval_id)
@@ -1370,6 +1585,12 @@ class FirestoreStateStore(StateStore):
         }
 
         def _create(transaction: Any) -> None:
+            existing_approval = _txn_get_snapshot(transaction, approval_ref)
+            existing_proposal = _txn_get_snapshot(transaction, proposal_ref)
+            if (existing_approval is not None and existing_approval.exists) or (
+                existing_proposal is not None and existing_proposal.exists
+            ):
+                raise ValueError(f"Approval already exists: {approval.approval_id}")
             transaction.set(approval_ref, approval_payload)
             transaction.set(proposal_ref, proposal_payload)
 
@@ -1377,9 +1598,25 @@ class FirestoreStateStore(StateStore):
 
     def save_approval(self, approval: ApprovalRequest) -> None:
         now_iso = _utc_now().isoformat()
-        payload = self._approval_doc_payload(approval, now_iso)
-        payload["created_at"] = now_iso
-        self._doc("approvals", approval.approval_id).set(payload)
+        ref = self._doc("approvals", approval.approval_id)
+
+        def _save(transaction: Any) -> None:
+            snap = _txn_get_snapshot(transaction, ref)
+            existing: Optional[ApprovalRequest] = None
+            created_at = now_iso
+            if snap is not None and snap.exists:
+                data = snap.to_dict() or {}
+                existing = ApprovalRequest.model_validate_json(data["record_json"])
+                created_at = data.get("created_at", now_iso)
+            _validate_save_approval(existing, approval)
+            payload = self._approval_doc_payload(approval, now_iso)
+            payload["created_at"] = created_at
+            if existing is None:
+                transaction.set(ref, payload)
+            else:
+                transaction.update(ref, payload)
+
+        self._run_transaction(_save)
 
     def get_approval(self, approval_id: str) -> Optional[ApprovalRequest]:
         snap = self._doc("approvals", approval_id).get()
@@ -1545,16 +1782,23 @@ class FirestoreStateStore(StateStore):
 
     # --- Redacted append-only audit records ---
     def append_audit_record(self, record: AuditRecord) -> None:
-        self._doc("audit_records", record.event_id).set(
-            {
-                "event_id": record.event_id,
-                "decision_id": record.decision_id,
-                "proposal_digest": record.proposal_digest,
-                "timestamp": record.timestamp.isoformat(),
-                "order_ns": self._next_order_ns(),
-                "record_json": record.model_dump_json(),
-            }
-        )
+        ref = self._doc("audit_records", record.event_id)
+        payload = {
+            "event_id": record.event_id,
+            "decision_id": record.decision_id,
+            "proposal_digest": record.proposal_digest,
+            "timestamp": record.timestamp.isoformat(),
+            "order_ns": self._next_order_ns(),
+            "record_json": record.model_dump_json(),
+        }
+
+        def _append(transaction: Any) -> None:
+            snap = _txn_get_snapshot(transaction, ref)
+            if snap is not None and snap.exists:
+                raise ValueError(f"Audit record already exists: {record.event_id}")
+            transaction.set(ref, payload)
+
+        self._run_transaction(_append)
 
     def list_audit_records(self, limit: int = 100) -> List[AuditRecord]:
         if limit <= 0:

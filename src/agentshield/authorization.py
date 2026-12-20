@@ -102,6 +102,19 @@ class AuthorizationLayer:
     - Manages ApprovalRequest store with single-use transitions
     - Revalidates before EVERY execution (ALLOW and post-approval)
     - Records every decision and outcome via AuditLogger
+
+    Persistence Confidentiality Boundary:
+    - `audit_records` & `execution_outbox`: strictly redacted (never raw
+      arguments, PII, or secrets; only digests, lengths/types, and allowlisted
+      error codes).
+    - `BLOCK` decisions (policy/risk blocks and all fail-closed paths): zero raw
+      `ActionProposal.arguments` persisted anywhere in `StateStore` (not in
+      `canonical_proposals`, `approval_proposals`, or `allowed_proposals`).
+    - `approval_proposals` (`REQUIRE_APPROVAL` only) & `allowed_proposals`
+      (`ALLOW` only, popped on execution): intentionally retain raw
+      `ActionProposal.arguments` so pre-execution digest verification and
+      guarded tool invocation survive restarts; access control, tenant
+      isolation, and retention belong to Issue #14.
     """
 
     def __init__(self, state_store: Optional[StateStore] = None) -> None:
@@ -203,15 +216,19 @@ class AuthorizationLayer:
         self,
         proposal: ActionProposal,
     ) -> Tuple[ActionProposal, AuthorizationDecision]:
-        """Evaluate a proposal and return both the evaluated canonical proposal and decision."""
-        decision = self.evaluate_proposal(proposal)
-        with self._lock:
-            canonical = self._store.get_canonical_proposal(decision.decision_id)
-        if canonical is None:
+        """Evaluate a proposal and return (canonical_proposal, decision) from memory.
+
+        Does not write or read `canonical_proposals` in `StateStore`; blocked
+        proposals never persist raw `ActionProposal.arguments`.
+        """
+        # Honor instance-level monkeypatches of evaluate_proposal (e.g., tests).
+        if "evaluate_proposal" in self.__dict__:
+            decision = self.evaluate_proposal(proposal)
             canonical = proposal.model_copy(
                 update={"proposal_digest": decision.proposal_digest}
             )
-        return canonical, decision
+            return canonical, decision
+        return self._evaluate_proposal_internal(proposal)
 
     def evaluate_proposal(
         self,
@@ -233,10 +250,28 @@ class AuthorizationLayer:
         Returns:
             AuthorizationDecision with decision, explanation, and approval_id if pending
         """
+        _canonical_proposal, decision = self._evaluate_proposal_internal(proposal)
+        return decision
+
+    def _evaluate_proposal_internal(
+        self,
+        proposal: ActionProposal,
+    ) -> Tuple[ActionProposal, AuthorizationDecision]:
+        """Evaluate a proposal and return (canonical_proposal, decision) directly from memory.
+
+        Persistence confidentiality boundary:
+        - `BLOCK` decisions (policy/risk and all fail-closed paths) persist zero
+          raw `ActionProposal.arguments` in `StateStore`.
+        - `REQUIRE_APPROVAL` persists its immutable snapshot only in
+          `approval_proposals` (never redundantly in `canonical_proposals`).
+        - `ALLOW` persists its snapshot only in `allowed_proposals` (popped on
+          execution; never redundantly in `canonical_proposals`).
+        - `audit_records` are strictly redacted by `AuditLogger`.
+        """
         try:
             # 1. Verify agent identity server-side
             if not self.is_known_agent(proposal.agent_id):
-                return self._create_block_decision(
+                return self._create_block_decision_with_canonical(
                     proposal,
                     "fail_closed_unknown_agent",
                     f"Unknown agent: {proposal.agent_id}",
@@ -247,7 +282,7 @@ class AuthorizationLayer:
             # Get server-side role (ignore self-asserted)
             server_role = self.get_agent_role(proposal.agent_id)
             if not server_role:
-                return self._create_block_decision(
+                return self._create_block_decision_with_canonical(
                     proposal,
                     "fail_closed_no_role",
                     f"No role registered for agent: {proposal.agent_id}",
@@ -283,7 +318,7 @@ class AuthorizationLayer:
                 try:
                     arg_schema(**proposal.arguments)
                 except ValidationError:
-                    return self._create_block_decision(
+                    return self._create_block_decision_with_canonical(
                         canonical_proposal,
                         "fail_closed_invalid_arguments",
                         f"Invalid arguments schema for tool '{proposal.tool_name}'",
@@ -343,7 +378,10 @@ class AuthorizationLayer:
                 explanation=explanation,
             )
 
-            # 9. Handle REQUIRE_APPROVAL - create approval request
+            # 9. Persist snapshots only when needed for restart-safe revalidation:
+            #    - REQUIRE_APPROVAL -> approval_proposals (atomic with approval row)
+            #    - ALLOW -> allowed_proposals (popped on execution)
+            #    - BLOCK -> nothing persisted (zero raw arguments in StateStore)
             approval_id = None
             if final_decision == DecisionType.REQUIRE_APPROVAL:
                 approval_id = self._create_approval_request(decision, canonical_proposal)
@@ -354,12 +392,7 @@ class AuthorizationLayer:
                         decision.decision_id, copy.deepcopy(canonical_proposal)
                     )
 
-            with self._lock:
-                self._store.save_canonical_proposal(
-                    decision.decision_id, copy.deepcopy(canonical_proposal)
-                )
-
-            # 10. Audit the decision (not executed yet)
+            # 10. Audit the decision (not executed yet; strictly redacted by AuditLogger)
             audit_logger.log_decision(
                 decision_id=decision.decision_id,
                 proposal_digest=proposal_digest,
@@ -378,11 +411,11 @@ class AuthorizationLayer:
                 approval_id=approval_id,
             )
 
-            return decision
+            return canonical_proposal, decision
 
         except Exception as e:
             # FAIL CLOSED on any error (sanitized — no raw exception message leaked)
-            return self._create_block_decision(
+            return self._create_block_decision_with_canonical(
                 proposal,
                 "fail_closed_exception",
                 f"Evaluation error ({type(e).__name__})",
@@ -453,7 +486,25 @@ class AuthorizationLayer:
         risk_level: RiskLevel,
         risk_factors: List[str],
     ) -> AuthorizationDecision:
-        """Create a BLOCK decision (fail-closed path)."""
+        """Create a BLOCK decision (fail-closed path; never persists raw arguments)."""
+        _canonical_proposal, decision = self._create_block_decision_with_canonical(
+            proposal,
+            matched_rule,
+            reason,
+            risk_level,
+            risk_factors,
+        )
+        return decision
+
+    def _create_block_decision_with_canonical(
+        self,
+        proposal: ActionProposal,
+        matched_rule: str,
+        reason: str,
+        risk_level: RiskLevel,
+        risk_factors: List[str],
+    ) -> Tuple[ActionProposal, AuthorizationDecision]:
+        """Create a BLOCK decision and canonical proposal without persisting raw arguments."""
         # Compute digest even for blocked proposals (using UNTRUSTED_EXTERNAL as safe default)
         canonical_proposal = ActionProposal(
             proposal_id=proposal.proposal_id,
@@ -492,7 +543,7 @@ class AuthorizationLayer:
             explanation=f"BLOCKED: {reason}",
         )
 
-        # Audit the block
+        # Audit the block (strictly redacted by AuditLogger; zero raw arguments persisted)
         audit_logger.log_decision(
             decision_id=decision.decision_id,
             proposal_digest=proposal_digest,
@@ -510,12 +561,7 @@ class AuthorizationLayer:
             explanation=decision.explanation,
         )
 
-        with self._lock:
-            self._store.save_canonical_proposal(
-                decision.decision_id, copy.deepcopy(canonical_proposal)
-            )
-
-        return decision
+        return canonical_proposal, decision
 
     # ========================================================================
     # Approval Management (single-use transitions)
