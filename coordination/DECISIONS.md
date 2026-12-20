@@ -114,7 +114,7 @@
   - Bind `(user_id, session_id, agent_id, agent_role)` strictly server-side; enforce ownership checks (`403`) on sessions, files, drafts, and approvals. Never trust caller-supplied identity fields.
 
 ## ADR-011: Secure File Uploads & Private Persistent Cloud Run Storage
-- **Status:** APPROVED (`#16`)
+- **Status:** APPROVED (`#16` — note: Issue `#15` multi-step orchestrator implemented in PR `#24` @ `7fa70b0`)
 - **Decision:**
   - Use a `FileStore` interface: isolated local directory (`0o700`, outside `static/`) in dev, and **persistent private Cloud Storage (GCS) bucket** in Cloud Run (never the container filesystem).
   - Allowlist `.pdf`, `.txt`, `.md`, `.csv`, `.json`; enforce magic-byte/MIME validation, `<= 5 MB` streaming cap, server-generated UUID object keys (no path traversal), and pure-Python `pypdf` extraction with page/character caps (zero shell execution).

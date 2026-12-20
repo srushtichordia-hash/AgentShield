@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-15 (PR `#24`) — Multi-Step Conversational Gemini Agent Orchestrator
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#24` squash-merged to `main` @ `7fa70b0a6251ad2c67df12a9f6a1e8b042c1b862`; feature branch deleted remotely and locally)
+- **Swarm Workers:** `orch-impl` (orchestrator, adapter, storage, authorization, API & fixes), `orch-tests` (28+ adversarial tests & regressions), `orch-reviewer` (read-only audit & re-verification).
+- **Changed Files (11):** `.env.example`, `src/agentshield/{agent_adapter,app,authorization,config,models,orchestrator,storage}.py`, `tests/{conftest,test_orchestrator,test_storage_persistence}.py`.
+- **Verification:** Full WSL `.venv/bin/pytest -v --tb=short` on PR branch: **`348 passed, 3 skipped, 5 warnings in 38.41s`**. Post-merge full WSL pytest on `main` (`7fa70b0`): **`348 passed, 3 skipped, 5 warnings in 36.74s`** (0 failed; `3 skipped` = opt-in live Gemini smoke tests).
+- **Security Review (`orch-reviewer`):** Initial: 0 Critical, 3 High (`H-1`–`H-3`), 5 Medium (`M-4`–`M-8`), 5 Low. All 3 High, all 5 Medium, and `L-10`/`L-11`/`L-13` fixed and independently re-verified: **0 Critical / 0 High / 0 Medium remaining; 0 regressions**.
+- **Remaining Limitations:** Live Gemini verification (`#4`) remains open/blocked pending `GEMINI_API_KEY`; real Firestore emulator/SDK concurrency testing remains outstanding; minor polish notes (`store=False` docstring, unused `_NON_RETRYABLE_STATUS_CODES`, `C-06` redaction tradeoff sending `arguments: {}` on prior `function_call` steps, legacy `_live_generate` config binding); conversational UI tracked under `#19`.
+- **Next Issue:** **`#16`** (`feature/issue-16-file-upload-tool`) — requires `pypdf` and `python-multipart` in WSL `.venv` (currently not installed).
+
+---
+
 ## ISSUE-14 (PR `#23`) — Server-Side Session Auth, Lifecycle Hardening, CSRF & Ownership Isolation
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#23` squash-merged to `main` @ `7451fe31dfccd4cd695ac9b14467eab28ca68d0c`; feature branch deleted remotely and locally)
