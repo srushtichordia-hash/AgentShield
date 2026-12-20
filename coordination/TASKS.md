@@ -1,13 +1,13 @@
 # AgentShield — Tasks & Coordination Board
 
 > **Tagline:** Trust the Agent. Verify Every Action.  
-> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Production-Oriented Swarm Execution — `main` @ `ff48762` (PRs `#11`, `#12`, and **`#22`** merged; **195 passed, 2 skipped, 0 failed**). Issue `#13` is `CLOSED`; starting Issue `#14` (`feature/issue-14-session-auth`).
+> **Authoritative spec:** `AGENTS.md` | **GitHub Repo:** https://github.com/srushtichordia-hash/AgentShield (Public) | **Current phase:** Production-Oriented Swarm Execution — `main` @ `7451fe3` (PRs `#11`, `#12`, `#22`, and **`#23`** merged; **299 passed, 2 skipped, 0 failed**). Issues `#13` and `#14` are `CLOSED`; next eligible issue is **`#15`**.
 
 ## Branch Topology
 
 | Branch | Commit SHA | Worktree | Pushed? |
 |---|---|---|---|
-| `main` | `ff48762` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22` merged) |
+| `main` | `7451fe3` | `C:\Users\srush\Desktop\AgentShield` | Yes (PRs `#11`, `#12`, `#22`, `#23` merged) |
 | `feat/impl-001-core-gateway` | `9f3ea77` | *(merged history)* | Yes |
 | `test/review-001-security-suite` | `aa13290` | `C:\Users\srush\Desktop\AgentShield-review-001` | Yes |
 | `integrate/mvp-release` | `c63ac02` | *(merged history)* | Yes |
@@ -43,8 +43,8 @@
 | Order | Issue | Milestone | Title | Branch | Owner / Reviewer | Depends On | Status |
 |---|---|---|---|---|---|---|---|
 | **1** | `#13` | `P1` | Persistent `StateStore` (SQLite WAL + Firestore) + idempotency/outbox ledger | `feature/persistent-state-store` *(deleted post-merge)* | Swarm (`storage-fsm-2`, `test-hardener`, `indep-reviewer-2`) | `main` @ `1169d92` | `CLOSED` (PR `#22` @ `ff48762`, **195 passed, 2 skipped, 0 failed**) |
-| **2** | `#14` | `P1` | Server-side session auth, lifecycle hardening, CSRF & ownership isolation | `feature/issue-14-session-auth` | Swarm (`auth-impl`, `auth-tests`, `auth-reviewer`) | `#13` | `IN_PROGRESS` |
-| **3** | `#15` | `P2` | Multi-step conversational Gemini agent orchestrator (mandatory mediation) | `feature/agent-orchestrator` | Claude Code / OpenCode | `#13`, `#14`, `#4` (live) | `BACKLOG` |
+| **2** | `#14` | `P1` | Server-side session auth, lifecycle hardening, CSRF & ownership isolation | `feature/issue-14-session-auth` *(deleted post-merge)* | Swarm (`auth-impl`, `auth-tests`, `auth-reviewer`) | `#13` | `CLOSED` (PR `#23` @ `7451fe3`, **299 passed, 2 skipped, 0 failed**) |
+| **3** | `#15` | `P2` | Multi-step conversational Gemini agent orchestrator (mandatory mediation) | `feature/issue-15-agent-orchestrator` | Swarm (next) | `#13`, `#14` (`#4` for live check) | `READY` |
 | **4** | `#16` | `P2` | Secure file upload, private GCS storage & untrusted document tool | `feature/file-upload-tool` | Claude Code / OpenCode | `#13`, `#14`, `#15` | `BACKLOG` |
 | **5** | `#17` | `P2` | SSRF-hardened controlled website retrieval tool (`fetch_webpage`) | `feature/ssrf-safe-web-tool` | Claude Code / OpenCode | `#13`, `#15` | `BACKLOG` |
 | **6** | `#19` | `P3` | Conversational AgentShield workspace UI (chat, upload, inline approvals) | `feature/chat-workspace-ui` | Claude Code / OpenCode | `#15`, `#16`, `#17` | `BACKLOG` |

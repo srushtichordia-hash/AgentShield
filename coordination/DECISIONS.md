@@ -104,7 +104,7 @@
   - **Idempotency & Outbox Ledger:** Track external side-effect executions under a unique `idempotency_key` (`proposal_digest` + `approval_id`/`decision_id`) with monotonic states `PENDING_DISPATCH → DISPATCHING → DISPATCHED | FAILED_TERMINAL`. Guarantees at-most-once dispatch claim inside AgentShield and records ambiguous dispatch failures truthfully — never blindly auto-retrying non-idempotent side effects.
 
 ## ADR-010: Production Session Authentication, Lifecycle, CSRF & Ownership Isolation
-- **Status:** APPROVED (`#14`)
+- **Status:** IMPLEMENTED (`#14`, PR `#23` squash-merged to `main` @ `7451fe3`)
 - **Context:** A superficial signed cookie alone does not support revocation, idle timeout, rotation, or strong server-side isolation.
 - **Decision:**
   - Issue cryptographically random opaque session tokens; store **SHA-256 hashes only** in `StateStore`.

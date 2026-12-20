@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-14 (PR `#23`) — Server-Side Session Auth, Lifecycle Hardening, CSRF & Ownership Isolation
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#23` squash-merged to `main` @ `7451fe31dfccd4cd695ac9b14467eab28ca68d0c`; feature branch deleted remotely and locally)
+- **Swarm Workers:** `auth-impl` (implementation & review fixes), `auth-tests` (adversarial suite & authenticated fixtures), `auth-reviewer` (read-only audit & re-verification).
+- **Changed Files (14):** `.env.example`, `src/agentshield/{app,audit,auth,authorization,config,demo_scenarios,models,provenance,storage}.py`, `tests/{conftest,test_api_mediation,test_auth_sessions,test_storage_persistence}.py`.
+- **Verification:** Targeted (`tests/test_auth_sessions.py tests/test_api_mediation.py`): **`140 passed in 19.53s`**. Full WSL `.venv/bin/pytest -v --tb=short` on PR branch: **`299 passed, 2 skipped, 5 warnings in 35.91s`**. Post-merge full WSL pytest on `main` (`7451fe3`): **`299 passed, 2 skipped, 5 warnings in 33.59s`** (0 failed; `2 skipped` = opt-in live Gemini smoke tests).
+- **Security Review (`auth-reviewer`):** Initial: 0 Critical, 0 High, 5 Medium (`M-1`–`M-5`), 9 Low. All 5 Medium + 6 Low (`L-1`, `L-3` duplicate headers, `L-4`, `L-5`, `L-6`, `L-9b`) fixed and independently re-verified: **0 Critical / 0 High / 0 Medium remaining; 0 regressions**.
+- **Remaining Limitations:** Real Firestore emulator/SDK optimistic-concurrency retry testing remains outstanding; deferred non-blocking Low items (`L-2` missing both Origin+Referer on login, `L-3` `TrustedHostMiddleware`, `L-7` streaming SQLite audit filter, `L-8` single-tx paired ownership writes, minor `L-9` notes); authenticated UI login/workspace wiring tracked under `#19`.
+- **Next Issue:** **`#15`** (`feature/issue-15-agent-orchestrator`) — multi-step conversational Gemini agent orchestrator with mandatory mediation.
+
+---
+
 ## ISSUE-13 (PR `#22`) — Persistent `StateStore` (SQLite WAL + Firestore), Approval FSM & Outbox Ledger
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#22` squash-merged to `main` @ `ff48762301b6864753e9143987d626de7654af1d`; feature branch deleted remotely and locally)
