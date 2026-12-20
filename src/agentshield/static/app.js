@@ -243,6 +243,54 @@
     while (node && node.firstChild) node.removeChild(node.firstChild);
   }
 
+  function renderMessageContent(container, rawText) {
+    const text = typeof rawText === "string" ? rawText : String(rawText ?? "");
+    const trimmed = text.trim();
+
+    let prefix = "";
+    let jsonCandidate = "";
+
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      jsonCandidate = trimmed;
+    } else {
+      const objIdx = text.indexOf("{");
+      const arrIdx = text.indexOf("[");
+      let startIdx = -1;
+      if (objIdx > 0 && arrIdx > 0) {
+        startIdx = Math.min(objIdx, arrIdx);
+      } else if (objIdx > 0) {
+        startIdx = objIdx;
+      } else if (arrIdx > 0) {
+        startIdx = arrIdx;
+      }
+      if (startIdx > 0) {
+        const leading = text.slice(0, startIdx).trim();
+        const suffix = text.slice(startIdx).trim();
+        if (leading.endsWith(":") && (suffix.endsWith("}") || suffix.endsWith("]"))) {
+          prefix = leading;
+          jsonCandidate = suffix;
+        }
+      }
+    }
+
+    if (jsonCandidate) {
+      try {
+        const parsed = JSON.parse(jsonCandidate);
+        if (parsed !== null && typeof parsed === "object") {
+          if (prefix) {
+            container.appendChild(el("div", "msg-text", prefix));
+          }
+          container.appendChild(el("pre", "msg-json-block", JSON.stringify(parsed, null, 2)));
+          return;
+        }
+      } catch (_err) {
+        // Fall through to plain text rendering.
+      }
+    }
+
+    container.textContent = text;
+  }
+
   function shortHash(value, n) {
     const len = n || 12;
     if (!value || typeof value !== "string") return "—";
@@ -1331,15 +1379,15 @@
             row.appendChild(
               el("span", "msg-label", state.activeSessionIsMock ? "Agent (Mock)" : "Agent (Gemini)")
             );
-            row.appendChild(
-              el("div", "msg-bubble msg-bubble-assistant" + (m.is_error ? " msg-bubble-error" : ""), m.content)
-            );
+            const bubble = el("div", "msg-bubble msg-bubble-assistant" + (m.is_error ? " msg-bubble-error" : ""));
+            renderMessageContent(bubble, m.content);
+            row.appendChild(bubble);
             timeline.appendChild(row);
           } else {
             const row = el("div", "msg-row msg-row-assistant");
-            row.appendChild(
-              el("div", "msg-bubble msg-bubble-tool-note", (m.tool_name ? m.tool_name + ": " : "") + m.content)
-            );
+            const bubble = el("div", "msg-bubble msg-bubble-tool-note");
+            renderMessageContent(bubble, (m.tool_name ? m.tool_name + ": " : "") + (m.content ?? ""));
+            row.appendChild(bubble);
             timeline.appendChild(row);
           }
         }
@@ -1828,7 +1876,12 @@
       if (err.status !== 401) showBanner("Failed to save draft: " + err.message, "error");
     } finally {
       state.draftsBusy = false;
-      for (const b of btnList) { if (b) b.disabled = false; }
+      if (state.authenticated) {
+        if (state.editingDraftId === null) renderDraftsList();
+        else {
+          for (const b of btnList) { if (b) b.disabled = false; }
+        }
+      }
     }
   }
 
@@ -1848,7 +1901,7 @@
       if (err.status !== 401) showBanner("Failed to delete draft: " + err.message, "error");
     } finally {
       state.draftsBusy = false;
-      for (const b of btnList) { if (b) b.disabled = false; }
+      if (state.authenticated) renderDraftsList();
     }
   }
 
@@ -1878,7 +1931,7 @@
       if (err.status !== 401) showBanner("Request send failed: " + err.message, "error");
     } finally {
       state.draftsBusy = false;
-      for (const b of btnList) { if (b) b.disabled = false; }
+      if (state.authenticated) renderDraftsList();
     }
   }
 
@@ -1922,8 +1975,7 @@
       if (err.status !== 401) showBanner("Draft approval failed: " + err.message, "error");
     } finally {
       state.draftsBusy = false;
-      if (approveBtn) approveBtn.disabled = false;
-      if (denyBtn) denyBtn.disabled = false;
+      if (state.authenticated) renderDraftsList();
     }
   }
 
