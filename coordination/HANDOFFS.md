@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-19 (PR `#27`) — Light Minimal Conversational AgentShield Workspace UI
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#27` squash-merged to `main` @ `f4637df3ba20b6e52994235b8bd614079004a8a9`; feature branch deleted remotely and locally)
+- **Swarm Workers:** `ui-impl` (light minimal UI rebuild & `#128` remediation), `ui-tests` (`tests/test_workspace_ui.py` static/DOM/route/E2E & regression tests), `ui-reviewer` (independent read-only audit & re-verification).
+- **Changed Files (4):** `src/agentshield/static/{index.html,styles.css,app.js}`, `tests/test_workspace_ui.py`.
+- **Verification:** `node --check src/agentshield/static/app.js` passed (exit 0); secret scan clean (`0` matches); targeted WSL pytest (`tests/test_workspace_ui.py tests/test_api_mediation.py`): **`86 passed in 8.75s`**. Full WSL `.venv/bin/pytest -v --tb=short` on PR branch: **`632 passed, 3 skipped, 5 warnings in 52.99s`**. Post-merge full WSL pytest on `main` (`f4637df`): **`632 passed, 3 skipped, 5 warnings in 49.07s`** (0 failed; `3 skipped` = opt-in live Gemini smoke tests).
+- **Security Review (`ui-reviewer`, #128 → #133):** Initial: 0 Critical, 1 High (`#1` null deref on `#chat-empty-state`), 3 Medium (`#2` incomplete DOM wipe on 401/sign-out, `#3` hidden `#inline-note` leakage, `#4` Audit-queue resolution stranding chat approvals), 6 Low (`#5`–`#10`). All 10 findings fixed & independently re-verified (**APPROVED — 0 Critical / 0 High / 0 Medium remaining**).
+- **Remaining Limitations:** Drafts tab is an honest Issue `#18` placeholder; live browser visual check not automated in pytest; live Gemini mode unverified (`GEMINI_API_KEY` unset; Issue `#4` open); two benign informational nits noted by `ui-reviewer` (prototype-safe lookup in enum maps and `if (state.authenticated)` guard before `showBanner()` in login handlers).
+- **Next Issue:** **`#18`** (`feature/issue-18-safe-email-tool`, execution order 7 of 9) — safe email drafting (`draft_email`) & approval-gated idempotent sending.
+
+---
+
 ## ISSUE-17 (PR `#26`) — SSRF-Hardened Controlled Website Retrieval (`fetch_webpage`)
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#26` squash-merged to `main` @ `64695e0d1934f2e62130a7ac47581c66e4a63ab4`; feature branch deleted remotely and locally)
