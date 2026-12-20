@@ -4,6 +4,18 @@ Newest entries at the top. Every agent handoff must follow the format in `coordi
 
 ---
 
+## ISSUE-20 (PR `#29`) — Independent 8-Area Production Security Audit & Regression Suite
+- **Date:** 2026-12-20
+- **Status:** `CLOSED` / `MERGED` (PR `#29` squash-merged to `main` @ `95179e1e6fd3aede165764c52e5bca92126c2d4e`; branch deleted remotely and locally)
+- **Swarm Workers:** `audit-reviewer` (read-only 8-area audit `#162` & re-verifications `#167`, `#172`), `audit-tests` (37 cross-module adversarial regression tests in `tests/test_prod_security_regression.py`), `audit-fixer` (remediation across 13 files `#165`, `#170`).
+- **Changed Files (14):** `.dockerignore`, `.env.example`, `Dockerfile`, `src/agentshield/{agent_adapter,app,audit,auth,authorization,config,orchestrator,provenance,tools}.py`, `src/agentshield/static/app.js`, `tests/test_prod_security_regression.py`.
+- **Verification:** `node --check src/agentshield/static/app.js` passed (exit 0); repo-wide secret & DOM-sink scans = `0` hits. Targeted WSL pytest (`tests/test_prod_security_regression.py`): **`37 passed in 8.97s`**. Full WSL pytest pre-merge: **`766 passed, 3 skipped, 5 warnings in 59.62s`**. Post-merge full WSL pytest on `main` (`95179e1`): **`766 passed, 3 skipped, 5 warnings in 60.15s`** (`3 skipped` = opt-in live Gemini smoke tests; `0 failed`).
+- **8-Area Security Review Summary (`#162` → `#167` → `#172`):** Initial: 0 Critical, 3 High (`H1` blocking sync endpoints, `H2` `Dockerfile` hardcoded safe env defaults & read-only `/app`, `H3` `.dockerignore` coverage), 9 Medium (`M1` post-approval draft digest/field verification, `M2` opt-in `AGENTSHIELD_REQUIRE_ORIGIN_ON_LOGIN` + proxy docs, `M3` ASGI security headers middleware, `M4` `scrypt` semaphore + bounded login rate limiter + mid-turn session revocation check, `M5` direct vs. transitive provenance doc, `M6` unserializable-arg fallback digest in `authorization.py` & `audit.py` + hard-pinned `store=False` in legacy `_live_generate` + `remaining_budget = max(0, ...)`, `M7` deferred stranded-draft/query-index notes, `M8` redacted `http_post`/`export_data`/`delete_file` tool logs + strict `_parse_bool_env` on `AGENTSHIELD_REQUIRE_APPROVAL`, `M9` upload extraction semaphore + `200_000`-char `ChatMessage.content` cap), plus Low DOM-wipe polish (`#chat-title`, `#chat-provenance-count`, `#login-username`, `#guard-sources-count`, `renderLiveGuardPanel()`). Final verdict: **`APPROVED` — 0 Critical / 0 High / 0 Medium actionable findings remaining.**
+- **Deferred / Remaining Limitations:** `M7` (recovery helper for stranded `PENDING_APPROVAL` drafts without `approval_id` or orphaned `DISPATCHING` outbox entries; indexed Firestore/SQLite `list_*` queries); minor Low notes (`_ensure_session_active` maps `PermissionError` to `403` vs `401`, hardcoded `company.com`/`internal.com`, `http_post` mock target classification, `socket.getaddrinfo` timeout, `FirestoreStateStore.revoke_all_user_sessions` count parity); real Firestore emulator/SDK testing pending; live Gemini mode unverified (`#4`, `GEMINI_API_KEY` unset).
+- **Next Gate:** **STOPPED at Issue `#21` explicit owner approval gate** (Cloud Run deployment, `gcloud` install/auth, GCP billing/IAM/Secret Manager/Firestore/GCS — no cloud mutations authorized or executed).
+
+---
+
 ## ISSUE-18 (PR `#28`) — Safe Email Drafting & Approval-Gated Idempotent Sending
 - **Date:** 2026-12-20
 - **Status:** `CLOSED` / `MERGED` (PR `#28` squash-merged to `main` @ `7643c17bf5e8573d60155c5416fcff94bdaa8e71`; feature branch deleted remotely and locally)
