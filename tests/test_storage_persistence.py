@@ -342,6 +342,9 @@ def test_sqlite_lazy_init_permissions_and_schema_scope(tmp_path):
             "users",
             "auth_sessions",
             "resource_owners",
+            "chat_sessions",
+            "chat_messages",
+            "chat_tool_events",
         }
         assert tables == expected_tables
     finally:

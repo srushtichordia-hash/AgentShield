@@ -45,10 +45,13 @@ from .models import (
     ApprovalRequest,
     ApprovalStatus,
     AuditRecord,
+    ChatMessage,
+    ChatSession,
     OutboxEntry,
     OutboxStatus,
     SessionRecord,
     SourceRecord,
+    ToolEventRecord,
     UserRecord,
 )
 
@@ -313,6 +316,50 @@ def _evaluate_approval_transition(
         updates["note"] = note
     updated = existing.model_copy(update=updates)
     return True, updated, "ok"
+
+
+def _validate_chat_session_update(
+    existing: Optional[ChatSession], incoming: ChatSession
+) -> None:
+    """Validate chat session updates: existence, immutable identity, monotonic provenance."""
+    if existing is None:
+        raise ValueError(f"Chat session not found: {incoming.session_id}")
+    if incoming.session_id != existing.session_id:
+        raise ValueError("Cannot change chat session_id.")
+    if incoming.owner_user_id != existing.owner_user_id:
+        raise ValueError(
+            f"Cannot change owner_user_id for chat session {existing.session_id!r}."
+        )
+    if incoming.agent_id != existing.agent_id:
+        raise ValueError(
+            f"Cannot change agent_id for chat session {existing.session_id!r}."
+        )
+    if incoming.agent_role != existing.agent_role:
+        raise ValueError(
+            f"Cannot change agent_role for chat session {existing.session_id!r}."
+        )
+    if incoming.mode != existing.mode:
+        raise ValueError(
+            f"Cannot change mode for chat session {existing.session_id!r}."
+        )
+    if incoming.owner_auth_session_id != existing.owner_auth_session_id:
+        raise ValueError(
+            f"Cannot change owner_auth_session_id for chat session {existing.session_id!r}."
+        )
+    if incoming.created_at != existing.created_at:
+        raise ValueError(
+            f"Cannot change created_at for chat session {existing.session_id!r}."
+        )
+    if not set(existing.provenance_ids).issubset(set(incoming.provenance_ids)):
+        raise ValueError(
+            f"Chat session {existing.session_id!r} provenance_ids must be monotonic (cannot remove taint)."
+        )
+
+
+def _to_utc_sort_key(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _txn_get_snapshot(transaction: Any, ref: Any) -> Any:
@@ -631,6 +678,40 @@ class StateStore(ABC):
     @abstractmethod
     def clear_resource_owners(self) -> None: ...
 
+    # --- Chat orchestrator state (Issue #15) ---
+    @abstractmethod
+    def create_chat_session(self, session: ChatSession) -> None: ...
+
+    @abstractmethod
+    def get_chat_session(self, session_id: str) -> Optional[ChatSession]: ...
+
+    @abstractmethod
+    def update_chat_session(self, session: ChatSession) -> None: ...
+
+    @abstractmethod
+    def list_chat_sessions(
+        self, owner_user_id: str, limit: int = 50
+    ) -> List[ChatSession]: ...
+
+    @abstractmethod
+    def append_chat_message(self, message: ChatMessage) -> None: ...
+
+    @abstractmethod
+    def list_chat_messages(
+        self, session_id: str, limit: int = 200
+    ) -> List[ChatMessage]: ...
+
+    @abstractmethod
+    def append_chat_tool_event(self, event: ToolEventRecord) -> None: ...
+
+    @abstractmethod
+    def list_chat_tool_events(
+        self, session_id: str, limit: int = 200
+    ) -> List[ToolEventRecord]: ...
+
+    @abstractmethod
+    def clear_chat_state(self) -> None: ...
+
     # --- Lifecycle ---
     @abstractmethod
     def close(self) -> None: ...
@@ -758,6 +839,33 @@ _SQLITE_SCHEMA_STATEMENTS = (
         owner_session_id TEXT,
         created_at TEXT NOT NULL,
         PRIMARY KEY (resource_type, resource_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_sessions (
+        session_id TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        record_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT UNIQUE NOT NULL,
+        session_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        record_json TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chat_tool_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT UNIQUE NOT NULL,
+        session_id TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        record_json TEXT NOT NULL
     )
     """,
 )
@@ -1797,6 +1905,200 @@ class SQLiteStateStore(StateStore):
         with self._write_tx() as conn:
             conn.execute("DELETE FROM resource_owners")
 
+    # --- Chat orchestrator state (Issue #15) ---
+    def create_chat_session(self, session: ChatSession) -> None:
+        now = _utc_now().isoformat()
+        with self._write_tx() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO chat_sessions (
+                        session_id, owner_user_id, updated_at, created_at, record_json
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        session.session_id,
+                        session.owner_user_id,
+                        session.updated_at.isoformat(),
+                        session.created_at.isoformat(),
+                        session.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Chat session already exists: {session.session_id}"
+                ) from exc
+
+            owner_row = conn.execute(
+                """
+                SELECT owner_user_id FROM resource_owners
+                WHERE resource_type = ? AND resource_id = ?
+                """,
+                ("chat_session", session.session_id),
+            ).fetchone()
+            if owner_row is not None:
+                if owner_row["owner_user_id"] != session.owner_user_id:
+                    raise ValueError(
+                        f"Resource (chat_session, {session.session_id}) is already owned by a different user."
+                    )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO resource_owners (
+                        resource_type, resource_id, owner_user_id, owner_session_id, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        "chat_session",
+                        session.session_id,
+                        session.owner_user_id,
+                        session.owner_auth_session_id,
+                        now,
+                    ),
+                )
+
+    def get_chat_session(self, session_id: str) -> Optional[ChatSession]:
+        with self._lock:
+            conn = self._ensure_connection()
+            row = conn.execute(
+                "SELECT record_json FROM chat_sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return ChatSession.model_validate_json(row["record_json"])
+
+    def update_chat_session(self, session: ChatSession) -> None:
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM chat_sessions WHERE session_id = ?",
+                (session.session_id,),
+            ).fetchone()
+            existing = ChatSession.model_validate_json(row["record_json"]) if row is not None else None
+            _validate_chat_session_update(existing, session)
+            conn.execute(
+                """
+                UPDATE chat_sessions
+                SET updated_at = ?, record_json = ?
+                WHERE session_id = ?
+                """,
+                (
+                    session.updated_at.isoformat(),
+                    session.model_dump_json(),
+                    session.session_id,
+                ),
+            )
+
+    def list_chat_sessions(
+        self, owner_user_id: str, limit: int = 50
+    ) -> List[ChatSession]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            conn = self._ensure_connection()
+            rows = conn.execute(
+                "SELECT record_json FROM chat_sessions WHERE owner_user_id = ?",
+                (owner_user_id,),
+            ).fetchall()
+        sessions = [ChatSession.model_validate_json(r["record_json"]) for r in rows]
+        sessions.sort(
+            key=lambda s: (_to_utc_sort_key(s.updated_at), _to_utc_sort_key(s.created_at)),
+            reverse=True,
+        )
+        return sessions[: int(limit)]
+
+    def append_chat_message(self, message: ChatMessage) -> None:
+        with self._write_tx() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO chat_messages (
+                        message_id, session_id, created_at, record_json
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        message.message_id,
+                        message.session_id,
+                        message.created_at.isoformat(),
+                        message.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Chat message already exists: {message.message_id}"
+                ) from exc
+
+    def list_chat_messages(
+        self, session_id: str, limit: int = 200
+    ) -> List[ChatMessage]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            conn = self._ensure_connection()
+            rows = conn.execute(
+                """
+                SELECT record_json FROM chat_messages
+                WHERE session_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (session_id, int(limit)),
+            ).fetchall()
+        rows = list(rows)
+        rows.reverse()
+        return [ChatMessage.model_validate_json(r["record_json"]) for r in rows]
+
+    def append_chat_tool_event(self, event: ToolEventRecord) -> None:
+        with self._write_tx() as conn:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO chat_tool_events (
+                        event_id, session_id, created_at, record_json
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        event.event_id,
+                        event.session_id,
+                        event.created_at.isoformat(),
+                        event.model_dump_json(),
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise ValueError(
+                    f"Chat tool event already exists: {event.event_id}"
+                ) from exc
+
+    def list_chat_tool_events(
+        self, session_id: str, limit: int = 200
+    ) -> List[ToolEventRecord]:
+        if limit <= 0:
+            return []
+        with self._lock:
+            conn = self._ensure_connection()
+            rows = conn.execute(
+                """
+                SELECT record_json FROM chat_tool_events
+                WHERE session_id = ?
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (session_id, int(limit)),
+            ).fetchall()
+        rows = list(rows)
+        rows.reverse()
+        return [ToolEventRecord.model_validate_json(r["record_json"]) for r in rows]
+
+    def clear_chat_state(self) -> None:
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM chat_tool_events")
+            conn.execute("DELETE FROM chat_messages")
+            conn.execute("DELETE FROM chat_sessions")
+
     def close(self) -> None:
         with self._lock:
             if self._conn is not None:
@@ -2681,6 +2983,187 @@ class FirestoreStateStore(StateStore):
 
     def clear_resource_owners(self) -> None:
         self._clear_collection("resource_owners")
+
+    # --- Chat orchestrator state (Issue #15) ---
+    def create_chat_session(self, session: ChatSession) -> None:
+        session_ref = self._doc("chat_sessions", session.session_id)
+        owner_key = self._hash_doc_key(f"chat_session\x00{session.session_id}")
+        owner_ref = self._doc("resource_owners", owner_key)
+        now_iso = _utc_now().isoformat()
+        session_payload = {
+            "session_id": session.session_id,
+            "owner_user_id": session.owner_user_id,
+            "updated_at": session.updated_at.isoformat(),
+            "created_at": session.created_at.isoformat(),
+            "record_json": session.model_dump_json(),
+        }
+
+        def _create(transaction: Any) -> None:
+            existing_sess = _txn_get_snapshot(transaction, session_ref)
+            existing_owner = _txn_get_snapshot(transaction, owner_ref)
+            if existing_sess is not None and existing_sess.exists:
+                raise ValueError(
+                    f"Chat session already exists: {session.session_id}"
+                )
+            if existing_owner is not None and existing_owner.exists:
+                owner_data = existing_owner.to_dict() or {}
+                if owner_data.get("owner_user_id") != session.owner_user_id:
+                    raise ValueError(
+                        f"Resource (chat_session, {session.session_id}) is already owned by a different user."
+                    )
+            transaction.set(session_ref, session_payload)
+            if existing_owner is None or not existing_owner.exists:
+                transaction.set(
+                    owner_ref,
+                    {
+                        "resource_type": "chat_session",
+                        "resource_id": session.session_id,
+                        "owner_user_id": session.owner_user_id,
+                        "owner_session_id": session.owner_auth_session_id,
+                        "created_at": now_iso,
+                    },
+                )
+
+        self._run_transaction(_create)
+
+    def get_chat_session(self, session_id: str) -> Optional[ChatSession]:
+        snap = self._doc("chat_sessions", session_id).get()
+        if not snap.exists:
+            return None
+        data = snap.to_dict() or {}
+        return ChatSession.model_validate_json(data["record_json"])
+
+    def update_chat_session(self, session: ChatSession) -> None:
+        ref = self._doc("chat_sessions", session.session_id)
+
+        def _update(transaction: Any) -> None:
+            snap = _txn_get_snapshot(transaction, ref)
+            existing = None
+            if snap is not None and snap.exists:
+                data = snap.to_dict() or {}
+                existing = ChatSession.model_validate_json(data["record_json"])
+            _validate_chat_session_update(existing, session)
+            transaction.update(
+                ref,
+                {
+                    "updated_at": session.updated_at.isoformat(),
+                    "record_json": session.model_dump_json(),
+                },
+            )
+
+        self._run_transaction(_update)
+
+    def list_chat_sessions(
+        self, owner_user_id: str, limit: int = 50
+    ) -> List[ChatSession]:
+        if limit <= 0:
+            return []
+        sessions: List[ChatSession] = []
+        for snap in self._col("chat_sessions").stream():
+            data = snap.to_dict() or {}
+            if data.get("owner_user_id") != owner_user_id:
+                continue
+            session = ChatSession.model_validate_json(data["record_json"])
+            if session.owner_user_id == owner_user_id:
+                sessions.append(session)
+        sessions.sort(
+            key=lambda s: (_to_utc_sort_key(s.updated_at), _to_utc_sort_key(s.created_at)),
+            reverse=True,
+        )
+        return sessions[: int(limit)]
+
+    def append_chat_message(self, message: ChatMessage) -> None:
+        ref = self._doc("chat_messages", message.message_id)
+        order_ns = self._next_order_ns()
+        payload = {
+            "message_id": message.message_id,
+            "session_id": message.session_id,
+            "created_at": message.created_at.isoformat(),
+            "order_ns": order_ns,
+            "record_json": message.model_dump_json(),
+        }
+
+        def _append(transaction: Any) -> None:
+            snap = _txn_get_snapshot(transaction, ref)
+            if snap is not None and snap.exists:
+                raise ValueError(
+                    f"Chat message already exists: {message.message_id}"
+                )
+            transaction.set(ref, payload)
+
+        self._run_transaction(_append)
+
+    def list_chat_messages(
+        self, session_id: str, limit: int = 200
+    ) -> List[ChatMessage]:
+        if limit <= 0:
+            return []
+        items: List[Tuple[int, str, ChatMessage]] = []
+        for snap in self._col("chat_messages").stream():
+            data = snap.to_dict() or {}
+            if data.get("session_id") != session_id:
+                continue
+            items.append(
+                (
+                    int(data.get("order_ns", 0)),
+                    str(data.get("created_at", "")),
+                    ChatMessage.model_validate_json(data["record_json"]),
+                )
+            )
+        items.sort(key=lambda triple: (triple[0], triple[1]))
+        lim = int(limit)
+        if len(items) > lim:
+            items = items[-lim:]
+        return [msg for _, _, msg in items]
+
+    def append_chat_tool_event(self, event: ToolEventRecord) -> None:
+        ref = self._doc("chat_tool_events", event.event_id)
+        order_ns = self._next_order_ns()
+        payload = {
+            "event_id": event.event_id,
+            "session_id": event.session_id,
+            "created_at": event.created_at.isoformat(),
+            "order_ns": order_ns,
+            "record_json": event.model_dump_json(),
+        }
+
+        def _append(transaction: Any) -> None:
+            snap = _txn_get_snapshot(transaction, ref)
+            if snap is not None and snap.exists:
+                raise ValueError(
+                    f"Chat tool event already exists: {event.event_id}"
+                )
+            transaction.set(ref, payload)
+
+        self._run_transaction(_append)
+
+    def list_chat_tool_events(
+        self, session_id: str, limit: int = 200
+    ) -> List[ToolEventRecord]:
+        if limit <= 0:
+            return []
+        items: List[Tuple[int, str, ToolEventRecord]] = []
+        for snap in self._col("chat_tool_events").stream():
+            data = snap.to_dict() or {}
+            if data.get("session_id") != session_id:
+                continue
+            items.append(
+                (
+                    int(data.get("order_ns", 0)),
+                    str(data.get("created_at", "")),
+                    ToolEventRecord.model_validate_json(data["record_json"]),
+                )
+            )
+        items.sort(key=lambda triple: (triple[0], triple[1]))
+        lim = int(limit)
+        if len(items) > lim:
+            items = items[-lim:]
+        return [ev for _, _, ev in items]
+
+    def clear_chat_state(self) -> None:
+        self._clear_collection("chat_tool_events")
+        self._clear_collection("chat_messages")
+        self._clear_collection("chat_sessions")
 
     def close(self) -> None:
         return None

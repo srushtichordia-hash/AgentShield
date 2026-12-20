@@ -7,7 +7,7 @@ import json
 import uuid
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -343,6 +343,97 @@ class ApprovalDecisionInput(BaseModel):
     expected_proposal_digest: Optional[str] = None
     reviewer: Optional[str] = None
     note: Optional[str] = None
+
+
+class ChatSessionStatus(str, Enum):
+    """Lifecycle status of a conversational orchestrator chat session (Issue #15)."""
+
+    ACTIVE = "ACTIVE"
+    AWAITING_APPROVAL = "AWAITING_APPROVAL"
+
+
+class ChatMessage(BaseModel):
+    """Persisted message within a conversational orchestrator session."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    message_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: str
+    role: Literal["user", "assistant", "tool"]
+    content: str
+    step_index: int = 0
+    tool_name: Optional[str] = None
+    call_id: Optional[str] = None
+    is_error: bool = False
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ToolEventRecord(BaseModel):
+    """Redacted record of a mediated tool call event (NEVER stores raw args/outputs)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    event_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    session_id: str
+    turn_id: str
+    step_index: int
+    call_id: str
+    tool_name: str
+    operation: str
+    target_resource: str
+    args_digest: str
+    redacted_args_summary: Dict[str, str]
+    provenance_ids: List[str]
+    effective_trust: TrustLevel
+    policy_rule: str
+    risk_level: RiskLevel
+    risk_score: int
+    decision: DecisionType
+    executed: bool
+    approval_id: Optional[str] = None
+    proposal_digest: str
+    explanation: str
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class ChatSession(BaseModel):
+    """Persistent conversational session owned by an authenticated user."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    owner_user_id: str
+    owner_auth_session_id: Optional[str] = None
+    agent_id: str
+    agent_role: str
+    title: str = "New Chat"
+    mode: Literal["mock", "live"] = "mock"
+    status: ChatSessionStatus = ChatSessionStatus.ACTIVE
+    provenance_ids: List[str] = Field(default_factory=list)
+    pending_approval_id: Optional[str] = None
+    pending_call_id: Optional[str] = None
+    pending_tool_name: Optional[str] = None
+    pending_turn_id: Optional[str] = None
+    pending_step_index: int = 0
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class OrchestratorTurnResult(BaseModel):
+    """Result returned by a single orchestrated conversation turn or approval resume."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    session: ChatSession
+    turn_id: str
+    status: Literal["COMPLETED", "AWAITING_APPROVAL", "MAX_STEPS_REACHED", "ERROR"]
+    assistant_message: Optional[ChatMessage]
+    tool_events: List[ToolEventRecord]
+    pending_approval: Optional[ApprovalRequest] = None
+    provenance_ids: List[str]
+    steps_executed: int
+    mode: Literal["mock", "live"]
+    is_mock: bool
 
 
 def compute_args_digest(arguments: Dict[str, Any]) -> str:

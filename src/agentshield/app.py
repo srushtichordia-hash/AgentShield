@@ -22,11 +22,15 @@ from .models import (
     AuditRecord,
     AuthContext,
     AuthorizationDecision,
+    ChatMessage,
+    ChatSession,
     DecisionType,
     DemoScenarioInput,
+    OrchestratorTurnResult,
     RiskLevel,
     SessionRecord,
     SourceRecord,
+    ToolEventRecord,
     TrustLevel,
 )
 import uuid
@@ -47,6 +51,7 @@ from .demo_scenarios import (
     setup_demo_agents,
 )
 from .agent_adapter import create_agent_adapter, detect_injection_indicators, DEFAULT_TOOLS_SCHEMA
+from .orchestrator import SessionConflictError, agent_orchestrator
 from .provenance import provenance_tracker
 
 logger = logging.getLogger(__name__)
@@ -117,6 +122,49 @@ class ProvenanceListResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     sources: List[SourceRecord]
+
+
+class ChatSessionCreateInput(BaseModel):
+    """Input for creating a conversational orchestrator session (Issue #15)."""
+    model_config = ConfigDict(extra="forbid")
+
+    title: Optional[str] = Field(default="New Chat", max_length=120)
+    mode: Optional[Literal["mock", "live"]] = None
+
+
+class ChatSessionCreateResponse(BaseModel):
+    """Response for creating a conversational orchestrator session."""
+    model_config = ConfigDict(extra="forbid")
+
+    session: ChatSession
+    is_mock: bool
+
+
+class ChatSessionListResponse(BaseModel):
+    """Response for listing conversational orchestrator sessions."""
+    model_config = ConfigDict(extra="forbid")
+
+    sessions: List[ChatSession]
+
+
+class ChatSessionDetailResponse(BaseModel):
+    """Response for reading full state of a conversational orchestrator session."""
+    model_config = ConfigDict(extra="forbid")
+
+    session: ChatSession
+    messages: List[ChatMessage]
+    tool_events: List[ToolEventRecord]
+    provenance_sources: List[SourceRecord]
+    pending_approval: Optional[ApprovalRequest] = None
+    is_mock: bool
+
+
+class ChatMessageInput(BaseModel):
+    """Input for sending a user message to an orchestrated chat session."""
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(..., min_length=1, max_length=4000)
+    max_steps: Optional[int] = Field(default=None, ge=1, le=20)
 
 
 class LoginInput(BaseModel):
@@ -840,6 +888,155 @@ async def list_provenance(
     """
     sources = provenance_tracker.list_sources(limit=limit, owner_user_id=auth.user_id)
     return ProvenanceListResponse(sources=sources)
+
+
+# ============================================================================
+# Conversational Agent Orchestrator Endpoints (Issue #15)
+# ============================================================================
+
+@app.post(
+    "/api/chat/sessions",
+    response_model=ChatSessionCreateResponse,
+    status_code=201,
+)
+async def create_chat_session(
+    input_data: ChatSessionCreateInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> ChatSessionCreateResponse:
+    """Create a new owner-bound conversational orchestrator session."""
+    try:
+        session, is_mock = agent_orchestrator.create_session(
+            auth=auth,
+            title=input_data.title or "New Chat",
+            mode=input_data.mode,
+        )
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except SessionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Failed to create chat session")
+        raise HTTPException(status_code=500, detail="Internal orchestrator error")
+
+    return ChatSessionCreateResponse(session=session, is_mock=is_mock)
+
+
+@app.get("/api/chat/sessions", response_model=ChatSessionListResponse)
+async def list_chat_sessions(
+    limit: int = Query(50, ge=1, le=200),
+    auth: AuthContext = Depends(require_auth),
+) -> ChatSessionListResponse:
+    """List conversational orchestrator sessions owned by the authenticated user."""
+    try:
+        sessions = agent_orchestrator.list_sessions(auth=auth, limit=limit)
+    except HTTPException:
+        raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception:
+        logger.exception("Failed to list chat sessions")
+        raise HTTPException(status_code=500, detail="Internal orchestrator error")
+
+    return ChatSessionListResponse(sessions=sessions)
+
+
+@app.get("/api/chat/sessions/{session_id}", response_model=ChatSessionDetailResponse)
+async def get_chat_session_detail(
+    session_id: str,
+    auth: AuthContext = Depends(require_auth),
+) -> ChatSessionDetailResponse:
+    """Get a chat session's messages, redacted tool events, provenance metadata, and pending approval."""
+    try:
+        detail = agent_orchestrator.get_session_detail(auth=auth, session_id=session_id)
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except SessionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Failed to fetch chat session detail")
+        raise HTTPException(status_code=500, detail="Internal orchestrator error")
+
+    return ChatSessionDetailResponse(**detail)
+
+
+@app.post(
+    "/api/chat/sessions/{session_id}/messages",
+    response_model=OrchestratorTurnResult,
+)
+async def send_chat_message(
+    session_id: str,
+    input_data: ChatMessageInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> OrchestratorTurnResult:
+    """Send a user message and run a bounded, fully mediated multi-step agent turn."""
+    try:
+        return agent_orchestrator.run_turn(
+            auth=auth,
+            session_id=session_id,
+            user_message=input_data.message,
+            max_steps=input_data.max_steps,
+        )
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except SessionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Failed to execute orchestrated chat turn")
+        raise HTTPException(status_code=500, detail="Internal orchestrator error")
+
+
+@app.post(
+    "/api/chat/sessions/{session_id}/approvals/{approval_id}",
+    response_model=OrchestratorTurnResult,
+)
+async def resolve_chat_approval(
+    session_id: str,
+    approval_id: str,
+    input_data: ApprovalDecisionInput,
+    auth: AuthContext = Depends(require_auth_and_csrf),
+) -> OrchestratorTurnResult:
+    """Resolve a pending approval for a paused chat session and resume continuation turn."""
+    try:
+        # Ignore caller-supplied reviewer; always bind authenticated auth.username server-side.
+        return agent_orchestrator.resolve_pending_approval(
+            auth=auth,
+            session_id=session_id,
+            approval_id=approval_id,
+            decision=input_data.decision,
+            expected_proposal_digest=input_data.expected_proposal_digest,
+            note=input_data.note,
+        )
+    except HTTPException:
+        raise
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except SessionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("Failed to resolve chat session approval")
+        raise HTTPException(status_code=500, detail="Internal orchestrator error")
 
 
 # ============================================================================
