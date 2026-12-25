@@ -6,6 +6,8 @@ AgentShield is a runtime security and provenance-aware authorization gateway for
 
 **Core principle:** *Gemini proposes actions. AgentShield authorizes actions.*
 
+- **Demo Video (Narrated Walkthrough on LinkedIn):** https://www.linkedin.com/feed/update/urn:li:activity:7542257676693532673/
+
 ---
 
 ## Why AgentShield?
@@ -214,6 +216,8 @@ See **[`docs/deploy-cloud-run.md`](docs/deploy-cloud-run.md)** for the complete 
 
 ### Live Deployment Status
 AgentShield has been verified live over HTTPS on Google Cloud Run in **Mock Mode** with Firestore Native persistence, private GCS uploads (uniform bucket-level access and enforced public-access prevention), Secret Manager bootstrap credentials, revision-recycle durability, and redacted Cloud Run logs (**`16/16` live HTTPS E2E checks passed**, including direct `POST /api/actions/evaluate` SSRF checks for `http://169.254.169.254/latest/meta-data/` on both `external_disallowed` and `public_web` returning `BLOCK` / `executed=False`; note Mock Mode chat itself does not synthesize `fetch_webpage` proposals — see [`coordination/HANDOFFS.md`](coordination/HANDOFFS.md) for the redacted report).
+
+Watch the narrated end-to-end walkthrough on LinkedIn: https://www.linkedin.com/feed/update/urn:li:activity:7542257676693532673/
 
 ---
 
