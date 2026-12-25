@@ -6,6 +6,7 @@ AgentShield is a runtime security and provenance-aware authorization gateway for
 
 **Core principle:** *Gemini proposes actions. AgentShield authorizes actions.*
 
+- **Live Demo (Free Render Tier, Mock Mode):** https://agentshield-ptju.onrender.com *(click **Dev Demo Sign-In**; first request after idle may take ~30–50s to wake)*
 - **Demo Video (Narrated Walkthrough on LinkedIn):** https://www.linkedin.com/feed/update/urn:li:activity:7542257676693532673/
 
 ---
@@ -215,7 +216,8 @@ See **[`docs/deploy-cloud-run.md`](docs/deploy-cloud-run.md)** for the complete 
 > **Cost & billing note (`ADR-014`):** None of the GCP or Gemini services (Cloud Run, Firestore, Cloud Storage, Secret Manager, Cloud Build, Artifact Registry, or Gemini API) are guaranteed zero-cost. An active billing account is required and metered charges apply beyond free quotas. Set a billing budget alert and a GCS upload lifecycle TTL rule before running production workloads.
 
 ### Live Deployment Status
-AgentShield has been verified live over HTTPS on Google Cloud Run in **Mock Mode** with Firestore Native persistence, private GCS uploads (uniform bucket-level access and enforced public-access prevention), Secret Manager bootstrap credentials, revision-recycle durability, and redacted Cloud Run logs (**`16/16` live HTTPS E2E checks passed**, including direct `POST /api/actions/evaluate` SSRF checks for `http://169.254.169.254/latest/meta-data/` on both `external_disallowed` and `public_web` returning `BLOCK` / `executed=False`; note Mock Mode chat itself does not synthesize `fetch_webpage` proposals — see [`coordination/HANDOFFS.md`](coordination/HANDOFFS.md) for the redacted report).
+- **Public Live Demo (Render Free Web Service, Mock Mode):** https://agentshield-ptju.onrender.com *(runs the hardened Docker image in Mock Mode with SQLite, local private uploads, `AGENTSHIELD_EMAIL_BACKEND=sandbox`, `AGENTSHIELD_DEV_DEMO_LOGIN=true`, and `GEMINI_STORE_INTERACTIONS=false`; free-tier instances spin down after 15 minutes of inactivity).*
+- **Sprint Cloud Run Verification (Historical):** AgentShield was also verified live over HTTPS on Google Cloud Run in **Mock Mode** with Firestore Native persistence, private GCS uploads (uniform bucket-level access and enforced public-access prevention), Secret Manager bootstrap credentials, revision-recycle durability, and redacted Cloud Run logs (**`16/16` live HTTPS E2E checks passed**, including direct `POST /api/actions/evaluate` SSRF checks for `http://169.254.169.254/latest/meta-data/` on both `external_disallowed` and `public_web` returning `BLOCK` / `executed=False`; note Mock Mode chat itself does not synthesize `fetch_webpage` proposals — see [`coordination/HANDOFFS.md`](coordination/HANDOFFS.md) for the redacted report). That temporary sprint lab environment was reclaimed after the event ended.
 
 Watch the narrated end-to-end walkthrough on LinkedIn: https://www.linkedin.com/feed/update/urn:li:activity:7542257676693532673/
 
